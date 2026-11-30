@@ -1067,22 +1067,43 @@ void framesLeavesWhoseOperandsAStubTookFromTheInstructionsAfterALoweredOne() {
             require(site.Address + site.Length <= taken.Address || taken.Address + taken.Length <= site.Address, "a framed site overlaps the stub");
 }
 
-void listsALeafWhoseStubbedOperandCannotMoveAsUnframed() {
+void widensTheLastOperandInAStubWithoutMovingItsLiterals() {
     std::vector<std::uint8_t> body = StoreDeeperBelowRsp;
     append(body, ReciprocalPackedSingles);
     append(body, VexLoadFarAboveRsp);
     append(body, LoadBelowRsp);
     const auto function = framelessLeaf(FramelessPrologue, body, FramelessExit);
-    const auto converted = convertedImage({leaf(StoreBelowPushes), function});
+    auto converted = convertedImage({leaf(StoreBelowPushes), function});
     require(converted.result.Trampolines.size() == 1, "the reciprocal was not lowered into a stub");
+    const auto lowered = converted.result.Trampolines[0];
+    const auto instructionStart = lowered.ReturnBranchOffset - VexLoadFarAboveRsp.size();
+    const auto padding = lowered.ReturnBranchOffset + 5;
+    const std::vector<std::uint8_t> widenedLoad{0xc5, 0xf8, 0x10, 0x94, 0x24, 0x90, 0x00, 0x00, 0x00};
+    const auto growth = widenedLoad.size() - VexLoadFarAboveRsp.size();
+    require(padding + growth < lowered.Body.size(), "the reciprocal stub has no literal pool behind its padding");
+
     Codegen::RedZoneFrameReport report;
     std::vector<Codegen::RedZoneDisplacement> displacements;
     const auto sites = Codegen::FrameRedZoneFunctions(converted.input.bytes, converted.input.segments, converted.input.functions, converted.result.Trampolines, report, displacements);
-    require(report.Framed == 1 && report.RedZoneFunctions == 2 && report.Skipped.size() == 1 && report.Skipped.begin()->second == 1, "the leaf whose stubbed operand cannot move was not the only one left");
-    require(report.SiteEdits.empty() && report.EditedStubs == 0, "a stub was edited although its leaf was not framed");
-    require(report.Unframed.size() == 1 && report.Unframed[0].Begin == converted.input.functions[1].Begin && report.Unframed[0].End == converted.input.functions[1].End, "the unframed leaf was not listed by its range");
-    require(report.Unframed[0].FirstReason == "rsp operand in another stub that cannot move" && report.Unframed[0].Reason == "overlaps another stub", "the unframed leaf does not tell why it was left");
-    require(sites.size() == 2 && sites[0].Address >= converted.input.functions[0].Begin && sites[1].Address >= converted.input.functions[0].Begin && sites[1].Address < converted.input.functions[0].End, "the first leaf was not framed on its own");
+    require(report.Framed == 2 && report.RedZoneFunctions == 2 && report.Unframed.empty(), "the leaf with the widened stub operand was not framed");
+    require(sites.size() == 4 && report.SiteEdits.size() == 1 && report.EditedStubs == 1, "the two leaves did not produce the expected set of stubs and edits");
+    const auto& edit = report.SiteEdits[0];
+    require(edit.Site == 0 && edit.BodyOffset == instructionStart && edit.ReplacedLength == VexLoadFarAboveRsp.size() && edit.Bytes == widenedLoad, "the stub edit did not widen the copied load correctly");
+    auto sitesAfter = converted.result.Trampolines;
+    Codegen::ApplyRedZoneSiteEdits(sitesAfter, report.SiteEdits);
+    auto expected = lowered.Body;
+    std::copy(widenedLoad.begin(), widenedLoad.end(), expected.begin() + instructionStart);
+    std::copy_n(lowered.Body.begin() + lowered.ReturnBranchOffset, 5, expected.begin() + lowered.ReturnBranchOffset + growth);
+    require(sitesAfter[0].Body == expected && sitesAfter[0].ReturnBranchOffset == lowered.ReturnBranchOffset + growth, "the widened load moved code or data outside the available padding");
+
+    converted.result.Trampolines[0].Body[padding] = 0x90;
+    Codegen::RedZoneFrameReport blocked;
+    displacements.clear();
+    const auto blockedSites = Codegen::FrameRedZoneFunctions(converted.input.bytes, converted.input.segments, converted.input.functions, converted.result.Trampolines, blocked, displacements);
+    require(blocked.Framed == 1 && blocked.RedZoneFunctions == 2 && blockedSites.size() == 2, "a stub without enough padding was treated as framed");
+    require(blocked.SiteEdits.empty() && blocked.EditedStubs == 0, "a stub edit was committed without enough padding");
+    require(blocked.Unframed.size() == 1 && blocked.Unframed[0].Begin == converted.input.functions[1].Begin && blocked.Unframed[0].End == converted.input.functions[1].End, "the unframed leaf was not listed by its range");
+    require(blocked.Unframed[0].FirstReason == "rsp operand in another stub that cannot move" && blocked.Unframed[0].Reason == "overlaps another stub", "the unframed leaf does not tell why it was left");
 }
 
 void listsEverySkippedLeafWithItsRange() {
@@ -1277,7 +1298,7 @@ int main() {
         framesLeavesCallingTheirOwnHelper();
         skipsSitesTakenByOtherStubs();
         framesLeavesWhoseOperandsAStubTookFromTheInstructionsAfterALoweredOne();
-        listsALeafWhoseStubbedOperandCannotMoveAsUnframed();
+        widensTheLastOperandInAStubWithoutMovingItsLiterals();
         listsEverySkippedLeafWithItsRange();
         framesLeafWithoutFramePointer();
         shiftsByTheDeepestOperandBelowRsp();

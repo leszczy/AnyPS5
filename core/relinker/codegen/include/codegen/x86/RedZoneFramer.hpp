@@ -27,6 +27,7 @@ struct RedZoneSiteEdit {
     std::size_t Site = 0;
     std::size_t BodyOffset = 0;
     std::vector<std::uint8_t> Bytes;
+    std::size_t ReplacedLength = 0;
 };
 
 struct RedZoneFrameReport {

@@ -10,12 +10,14 @@ LOAD_RVA = 0x10000
 MARK_OFFSET = 0x28
 LEAF = 0x240
 GROWING_LEAF = 0x280
+UNFRAMABLE_LEAF = 0x2c0
 PROLOGUE = bytes.fromhex("53 41 56 41 57")
 EXIT = bytes.fromhex("41 5f 41 5e 5b c3")
 RECIPROCAL = bytes.fromhex("c5 f8 53 c1")
 STORE_BELOW_RSP = bytes.fromhex("c5 f8 11 44 24 e0")
 STORE_BELOW_RSP_MOVED = bytes.fromhex("c5 f8 11 44 24 00")
 LOAD_FAR_ABOVE_RSP = bytes.fromhex("c5 f8 10 54 24 50")
+LOAD_FAR_ABOVE_RSP_MOVED = bytes.fromhex("c5 f8 10 94 24 90 00 00 00")
 LOAD_BELOW_RSP = bytes.fromhex("48 8b 44 24 e0")
 STORE_DEEPER_BELOW_RSP = bytes.fromhex("48 89 7c 24 c0")
 LOAD_DEEPER_BELOW_RSP = bytes.fromhex("48 8b 44 24 c0")
@@ -33,18 +35,30 @@ def growing_leaf():
     return PROLOGUE + STORE_DEEPER_BELOW_RSP + RECIPROCAL + LOAD_FAR_ABOVE_RSP + LOAD_DEEPER_BELOW_RSP + EXIT
 
 
-def build(growing):
+def unframable_leaf():
+    return PROLOGUE + STORE_BELOW_RSP + bytes.fromhex("48 31 e0") + LOAD_BELOW_RSP + EXIT
+
+
+def build(growing, unframable=False):
     image = fixture()
     entry = call(0x210, LEAF)
     if growing:
         entry += call(0x215, GROWING_LEAF)
+    if unframable:
+        entry += call(0x210 + len(entry), UNFRAMABLE_LEAF)
     entry += b"\xb8\x2a\x00\x00\x00\xc3"
     image[0x210:0x210 + len(entry)] = entry
     image[0x220:0x240] = b"\xcc" * 0x20
     image[LEAF:LEAF + len(leaf())] = leaf()
-    image[LEAF + len(leaf()):GROWING_LEAF] = b"\xcc" * (GROWING_LEAF - LEAF - len(leaf()))
+    end = LEAF + len(leaf())
+    image[end:GROWING_LEAF] = b"\xcc" * (GROWING_LEAF - end)
+    end = GROWING_LEAF
     if growing:
-        image[GROWING_LEAF:GROWING_LEAF + len(growing_leaf())] = growing_leaf()
+        end += len(growing_leaf())
+        image[GROWING_LEAF:end] = growing_leaf()
+    if unframable:
+        image[end:UNFRAMABLE_LEAF] = b"\xcc" * (UNFRAMABLE_LEAF - end)
+        image[UNFRAMABLE_LEAF:UNFRAMABLE_LEAF + len(unframable_leaf())] = unframable_leaf()
     return image
 
 
@@ -91,19 +105,25 @@ def main():
 
         log, data = convert(work, "growing", build(True), ["--to-intel", "--frame-red-zone"])
         assert "Intel conversion: 0 in place, 2 stubs, 0 kept" in log, log
-        assert "skipped 1: overlaps another stub (at 0x280 after \"rsp operand in another stub that cannot move\")" in log, log
-        assert "1 code ranges (31 bytes) keep their red zone and go into the mark of the image" in log, log
+        assert "skipped" not in log and mark(data)[0] == b"APS5RZ01" and ".rzgap" not in sections(data), log
+        stub_rva, _, stub = sections(data)[".amdstub"][0]
+        assert stub.count(STORE_BELOW_RSP_MOVED) == 1 and stub.count(LOAD_FAR_ABOVE_RSP_MOVED) == 1 and stub.count(LOAD_FAR_ABOVE_RSP) == 0
+        branch = stub.index(LOAD_FAR_ABOVE_RSP_MOVED) + len(LOAD_FAR_ABOVE_RSP_MOVED)
+        assert stub[branch] == 0xe9
+        return_rva = stub_rva + branch + 5 + struct.unpack_from("<i", stub, branch + 1)[0]
+        assert return_rva == LOAD_RVA + GROWING_LEAF + len(growing_leaf()) - len(LOAD_DEEPER_BELOW_RSP) - len(EXIT)
+
+        log, data = convert(work, "partial", build(True, True), ["--to-intel", "--frame-red-zone"])
+        assert f"1 code ranges ({len(unframable_leaf())} bytes) keep their red zone and go into the mark of the image" in log, log
         assert "the executable is marked as framed except the ranges it lists (1 leaves or code ranges left, 1 listed in the mark); 0 of 0 guest modules are not marked" in log, log
         assert "libc arms no page tracking block" not in log, log
         identifier, (rva, count) = mark(data)
         assert identifier == b"APS5RZ02" and count == 1, (identifier, rva, count)
         table = sections(data)[".rzgap"]
         assert len(table) == 1 and table[0][0] == rva and table[0][1] == 8, table
-        assert struct.unpack("<II", table[0][2][:8]) == (LOAD_RVA + GROWING_LEAF, LOAD_RVA + GROWING_LEAF + len(growing_leaf()))
+        assert struct.unpack("<II", table[0][2][:8]) == (LOAD_RVA + UNFRAMABLE_LEAF, LOAD_RVA + UNFRAMABLE_LEAF + len(unframable_leaf()))
         pe = struct.unpack_from("<I", data, 0x3c)[0]
         assert struct.unpack_from("<I", data, pe + 24 + 56)[0] == rva + 0x1000
-        stub = sections(data)[".amdstub"][0][2]
-        assert stub.count(STORE_BELOW_RSP_MOVED) == 1 and stub.count(LOAD_FAR_ABOVE_RSP) == 1, "the stub of the unframed leaf was edited"
 
         log, data = convert(work, "plain", build(True), ["--frame-red-zone"])
         assert "skipped" not in log and mark(data)[0] == b"APS5RZ01" and ".rzgap" not in sections(data), log

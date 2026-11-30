@@ -1,6 +1,7 @@
 #include <codegen/x86/RedZoneFramer.hpp>
 #include <codegen/CodegenException.hpp>
 #include <codegen/IInstructionScanner.hpp>
+#include <codegen/x86/Amd64OnlySubstitutionTable.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
 #include <algorithm>
 #include <cstring>
@@ -17,6 +18,7 @@ namespace {
 constexpr std::uint8_t kRegRsp = 4;
 constexpr std::uint8_t kRegRbp = 5;
 constexpr std::size_t kJumpBytes = 5;
+constexpr std::size_t kMaxInstructionBytes = 15;
 constexpr std::int64_t kRedZoneBytes = 0x80;
 constexpr std::int64_t kStackAlignment = 16;
 constexpr std::uint8_t kJumpBack[] = {0xe9, 0x00, 0x00, 0x00, 0x00};
@@ -345,6 +347,22 @@ std::optional<std::vector<std::uint8_t>> withDisplacement(const std::uint8_t* co
     for (std::size_t index = 0; index < (narrow ? 1u : 4u); ++index) bytes.push_back(static_cast<std::uint8_t>(value >> (8 * index)));
     bytes.insert(bytes.end(), code + use.DispOffset + oldBytes, code + insn.Length);
     return bytes;
+}
+
+bool fitsBeforeStubLiterals(const TrampolineSite& site, const RedZoneSiteEdit& edit) {
+    if (edit.ReplacedLength == 0 || edit.ReplacedLength >= edit.Bytes.size() ||
+        edit.Bytes.size() > kMaxInstructionBytes ||
+        edit.BodyOffset > site.ReturnBranchOffset || edit.ReplacedLength != site.ReturnBranchOffset - edit.BodyOffset ||
+        site.ReturnBranchOffset > site.Body.size() || kJumpBytes > site.Body.size() - site.ReturnBranchOffset) return false;
+    const auto growth = edit.Bytes.size() - edit.ReplacedLength;
+    const auto padding = site.ReturnBranchOffset + kJumpBytes;
+    constexpr auto align = Amd64OnlySubstitutionTable::kStubAlignment;
+    if (growth > site.Body.size() - padding ||
+        growth > (align - padding % align) % align ||
+        std::any_of(site.Relocations.begin(), site.Relocations.end(), [&](const StubRelocation& relocation) { return relocation.InstructionEnd > edit.BodyOffset; })) return false;
+    const auto branch = site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset);
+    return std::equal(std::begin(kJumpBack), std::end(kJumpBack), branch) &&
+        std::all_of(branch + kJumpBytes, branch + kJumpBytes + growth, [](const auto byte) { return byte == Amd64OnlySubstitutionTable::kTrapFill; });
 }
 
 std::optional<std::pair<std::uint8_t, std::uint8_t>> modRmFields(const std::uint8_t* code, const Insn& insn, const std::uint8_t opcode, const bool wide, const bool registerForm) {
@@ -1394,8 +1412,20 @@ void frameSegment(
             for (const auto k : rspOperands) {
                 const auto use = memoryUse(at(k), body[k]);
                 if (const auto inStub = inStubs.find(k); inStub != inStubs.end()) {
-                    if (auto moved = movedDisplacement(use, bodyShift)) siteEdits.push_back({inStub->second.Site, inStub->second.BodyOffset + use.DispOffset, std::move(*moved)});
-                    else if (reason == nullptr) reason = "rsp operand in another stub that cannot move";
+                    const auto [site, offset] = inStub->second;
+                    if (auto moved = movedDisplacement(use, bodyShift)) {
+                        siteEdits.push_back({site, offset + use.DispOffset, std::move(*moved)});
+                        continue;
+                    }
+                    if (auto widened = withDisplacement(at(k), body[k], use, use.RspDisp + bodyShift);
+                        widened && body[k].Info.FlowKind == ControlFlowKind::Sequential) {
+                        RedZoneSiteEdit edit{site, offset, std::move(*widened), body[k].Length};
+                        if (fitsBeforeStubLiterals(existing[site], edit)) {
+                            siteEdits.push_back(std::move(edit));
+                            continue;
+                        }
+                    }
+                    if (reason == nullptr) reason = "rsp operand in another stub that cannot move";
                     continue;
                 }
                 if (auto moved = movedDisplacement(use, bodyShift)) moves.emplace(k, std::pair{body[k].Offset + use.DispOffset, std::move(*moved)});
@@ -1691,6 +1721,18 @@ std::vector<RedZoneFunction> SplitUncoveredCode(const std::vector<std::uint8_t>&
 
 void ApplyRedZoneSiteEdits(std::vector<TrampolineSite>& sites, const std::vector<RedZoneSiteEdit>& edits) {
     for (const auto& edit : edits) {
+        if (edit.ReplacedLength != 0) {
+            if (edit.Site >= sites.size() || !fitsBeforeStubLiterals(sites[edit.Site], edit))
+                throw CodegenException("Widened red-zone edit does not fit before stub literals");
+            auto& site = sites[edit.Site];
+            const auto body = site.Body.begin();
+            const auto branch = body + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset);
+            const auto growth = edit.Bytes.size() - edit.ReplacedLength;
+            std::move_backward(branch, branch + kJumpBytes, branch + kJumpBytes + growth);
+            std::copy(edit.Bytes.begin(), edit.Bytes.end(), body + static_cast<std::ptrdiff_t>(edit.BodyOffset));
+            site.ReturnBranchOffset += growth;
+            continue;
+        }
         if (edit.Site >= sites.size() || edit.Bytes.empty() || edit.BodyOffset > sites[edit.Site].Body.size() || edit.Bytes.size() > sites[edit.Site].Body.size() - edit.BodyOffset || edit.BodyOffset + edit.Bytes.size() > sites[edit.Site].ReturnBranchOffset)
             throw CodegenException("Red-zone edit of a stub lies outside its body");
         std::copy(edit.Bytes.begin(), edit.Bytes.end(), sites[edit.Site].Body.begin() + static_cast<std::ptrdiff_t>(edit.BodyOffset));
