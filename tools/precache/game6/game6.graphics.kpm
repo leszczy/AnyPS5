@@ -1,0 +1,24 @@
+# kyty pipeline manifest v1
+M 7d379d70e9fa vs code=12a47bd513e9932f cur=33
+M f52bdd353c8f vs code=12a47bd513e9932f cur=33 gg
+M 9e21130dec4d ps code=ad33a0d94e8c3611 ud=6 cur=19 sysbase=2 center=0 smask=f0f0f omode=4,4,4 posx posy faceall early in=0 sb=-,-,- si=n:Float/d:2D,n:Float/d:2D,n:Float/d:2D,n:Float/d:2D/ir:3/im:152/heap,n:Float/d:2D/ir:3/im:152/heap ss=-,ir:1/im:22/is:6,ir:2/im:87/is:6,ir:1,ir:1,ir:2,ir:2
+M 23fea86b3a27 ps code=ad33a0d94e8c3611 ud=6 cur=19 sysbase=2 center=0 smask=f0f0f omode=4,4,4 posx posy faceall early in=0 sb=-,-,- si=n:Float/d:2D,n:Float/d:2D,n:Float/d:2D,n:Float/d:2D/ir:3/im:216/heap,n:Float/d:2D/ir:3/im:216/heap ss=-,ir:1/im:22/is:6,ir:2/im:87/is:7,ir:1,ir:1,ir:2,ir:2
+M e4e28051a97b ps code=ad33a0d94e8c3611 ud=6 cur=19 sysbase=2 center=0 smask=f0f0f omode=4,4,4 posx posy faceall early in=0 sb=-,-,- si=n:Float/d:2D,n:Float/d:2D,n:Float/d:2D,n:Float/d:2D/ir:3/im:168/heap,n:Float/d:2D/ir:3/im:168/heap ss=-,ir:1/im:22/is:7,ir:2/im:151/is:4,ir:1,ir:1,ir:2,ir:2
+M 9f4ad867172f ps code=ad33a0d94e8c3611 ud=6 cur=19 sysbase=2 center=0 smask=f0f0f omode=4,4,4 posx posy faceall early in=0 sb=-,-,- si=n:Float/d:2D,n:Float/d:2D,n:Float/d:2D,n:Float/d:2D/ir:3/im:280/heap,n:Float/d:2D/ir:3/im:280/heap ss=-,ir:1/im:22/is:7,ir:2/im:151/is:7,ir:1,ir:1,ir:2,ir:2
+M 72f3b200b3ba ps code=ad33a0d94e8c3611 ud=6 cur=19 sysbase=2 center=0 smask=f0f0f omode=4,4,4 posx posy faceall early in=0 sb=-,-,- si=n:Float/d:2D,n:Float/d:2D,n:Float/d:2D,n:Float/d:2D/ir:3/im:296/heap,n:Float/d:2D/ir:3/im:296/heap ss=-,ir:1/im:22/is:8,ir:2/im:279/is:4,ir:1,ir:1,ir:2,ir:2
+M 8c62fc02d532 ps code=ad33a0d94e8c3611 ud=6 cur=19 sysbase=2 center=0 smask=f0f0f omode=4,4,4 posx posy faceall early in=0 sb=-,-,- si=n:Float/d:2D,n:Float/d:2D,n:Float/d:2D,n:Float/d:2D/ir:3/im:312/heap,n:Float/d:2D/ir:3/im:312/heap ss=-,ir:1/im:22/is:8,ir:2/im:279/is:5,ir:1,ir:1,ir:2,ir:2
+M e193b9a2064d ps code=ad33a0d94e8c3611 ud=6 cur=19 sysbase=2 center=0 smask=f0f0f omode=4,4,4 posx posy faceall early in=0 sb=-,-,- si=n:Float/d:2D,n:Float/d:2D,n:Float/d:2D,n:Float/d:2D/ir:3/im:344/heap,n:Float/d:2D/ir:3/im:344/heap ss=-,ir:1/im:22/is:8,ir:2/im:279/is:6,ir:1,ir:1,ir:2,ir:2
+P v=7d379d70e9fa p=9e21130dec4d fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=f52bdd353c8f p=9e21130dec4d fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=7d379d70e9fa p=23fea86b3a27 fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=f52bdd353c8f p=23fea86b3a27 fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=7d379d70e9fa p=e4e28051a97b fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=f52bdd353c8f p=e4e28051a97b fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=7d379d70e9fa p=9f4ad867172f fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=f52bdd353c8f p=9f4ad867172f fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=7d379d70e9fa p=72f3b200b3ba fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=f52bdd353c8f p=72f3b200b3ba fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=7d379d70e9fa p=8c62fc02d532 fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=f52bdd353c8f p=8c62fc02d532 fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=7d379d70e9fa p=e193b9a2064d fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList
+P v=f52bdd353c8f p=e193b9a2064d fv=c0.0.1 fp=c0.0.1 plain cc=5 c0=R8G8B8A8Srgb c2=R8G8B8A8Unorm c4=R8G8B8A8Unorm m0=f m2=f m4=f topo=TriangleList

@@ -1,0 +1,102 @@
+{
+  "bundle": {
+    "bytes": 246563760,
+    "sha256": "c580dff0b45d139e147196f571cb6c103cc824c9320b5f154a774d14e7f0e788"
+  },
+  "spans": [
+    [
+      147566740,
+      340
+    ],
+    [
+      147567958,
+      340
+    ],
+    [
+      147569169,
+      216
+    ],
+    [
+      147570252,
+      80
+    ]
+  ],
+  "functions": {
+    "1a402081f322520c490cfbbd8dd9d7cf4d6051bf5cced06b5a009bacd68e257d": [
+      0,
+      2,
+      2,
+      2
+    ],
+    "5a7c8656b63c98e1277e7671b6d3a514d8c3874abd31c70ae364d9f8800a5e77": [
+      0,
+      3,
+      3,
+      3
+    ],
+    "6d1d0960266dd68248b8a5e82d3c1ae005dcee96d5fa4cdcdb21e5cc218a9e23": [
+      1,
+      2,
+      2,
+      2
+    ],
+    "6f7cd4dcb9caec24466190c2012bafd327dc66147124d57dafe09e788d7a3f3b": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      2,
+      2,
+      2,
+      2,
+      2
+    ],
+    "80a1dfb1c181831fff728f6b8d3d648542f29c6e422ad01f49c781ef8f746647": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "c914b61a5bd487bfdf715e6fc5fa1d8462a04778d223a35dd2c2f8d12961481b": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      3,
+      3,
+      3,
+      3,
+      3
+    ],
+    "daff3c8773ce4bc491268cdbcbc135033493f79d2021ec8deb64bf335fa66dfa": [
+      3,
+      3,
+      3,
+      3,
+      3
+    ],
+    "f7374d6a56c139ecf2cabf896bd5da960be254036a89be40e92eeb62c99c42eb": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "portable_text_sha256": {
+    ".kpm": "ae0dd28419e50edb61bee70170ed869ac06e2ccc8998662bce91d42a340135d9",
+    ".compute.kpm": "6fdf805d87c13c0ed1e782f160bf0f70dbdd4ad8c0eb95a4ba60857625191752",
+    ".graphics.kpm": "f08017dadc628e557ccd601d651fb115cb781016ab97d1e20a2cafdddf4d70e7",
+    ".use": "751f2f2cec4a40aa1610df04329cdadccac4ba883a7016c169b62974379a5d81"
+  }
+}
