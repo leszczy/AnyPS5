@@ -26,6 +26,7 @@ constexpr std::array DescriptorPoolSizes = {
 
 constexpr uint32_t LargeSetsPerPool             = 4;
 constexpr uint32_t ExactTransientSampledImages = 32768u;
+constexpr uint64_t OneShotSampledImageBudget   = 1u << 20u;
 constexpr uint32_t TablePoolDescriptors         = 1u << 18u;
 constexpr size_t   SpareTablePools              = 4;
 constexpr uint32_t TablePoolSets                = 256;
@@ -298,7 +299,7 @@ DescriptorHeap::~DescriptorHeap() {
 		m_master_semaphore.Wait(tick);
 		MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
 	}
-	for (const auto& entry: m_one_shot_pools) MemoryTelemetry::Destroy(m_graphics.device, entry.first);
+	for (const auto& entry: m_one_shot_pools) MemoryTelemetry::Destroy(m_graphics.device, entry.first.pool);
 }
 
 vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
@@ -451,11 +452,20 @@ void DescriptorHeap::RetireCurrentPool() {
 size_t DescriptorHeap::ReclaimCompletedOneShotPools() {
 	size_t reclaimed = 0;
 	while (!m_one_shot_pools.empty() && m_master_semaphore.IsFree(m_one_shot_pools.front().second)) {
-		MemoryTelemetry::Destroy(m_graphics.device, m_one_shot_pools.front().first);
+		const auto& pool = m_one_shot_pools.front().first;
+		MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
+		m_one_shot_sampled_images -= pool.sampled_images;
 		m_one_shot_pools.pop_front();
 		++reclaimed;
 	}
 	return reclaimed;
+}
+
+uint64_t DescriptorHeap::PendingOneShotSampledImagesUnderPressure() {
+	if (m_one_shot_sampled_images < OneShotSampledImageBudget) return 0;
+	m_master_semaphore.Refresh();
+	(void)ReclaimCompletedOneShotPools();
+	return m_one_shot_sampled_images >= OneShotSampledImageBudget ? m_one_shot_sampled_images : 0;
 }
 
 size_t DescriptorHeap::ReclaimCompletedPools() {
@@ -621,7 +631,10 @@ DescriptorHeap::OneShotAllocation DescriptorHeap::TryAllocateOneShot(
 		return {nullptr, result, "set allocation"};
 	}
 
-	m_one_shot_pools.emplace_back(pool, m_master_semaphore.CurrentTick());
+	const auto sampled = std::ranges::find(sizes, vk::DescriptorType::eSampledImage, &vk::DescriptorPoolSize::type);
+	const auto sampled_images = sampled != sizes.end() ? sampled->descriptorCount : 0;
+	m_one_shot_pools.emplace_back(OneShotPool {pool, sampled_images}, m_master_semaphore.CurrentTick());
+	m_one_shot_sampled_images += sampled_images;
 	return {set, result, nullptr};
 }
 

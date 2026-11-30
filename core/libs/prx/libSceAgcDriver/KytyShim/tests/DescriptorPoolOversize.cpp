@@ -164,7 +164,8 @@ int main() {
 		Libs::Graphics::DescriptorHeap  heap(vulkan.graphics, master_semaphore);
 
 		const auto regular_set = heap.Commit(layout);
-		if (!regular_set || DescriptorPoolOversizeTestAccess::OneShots(heap) != 1) {
+		if (!regular_set || DescriptorPoolOversizeTestAccess::OneShots(heap) != 1 ||
+		    heap.PendingOneShotSampledImagesUnderPressure() != 0) {
 			std::fprintf(stderr,
 			             "kyty_shim_descriptor_pool_oversize: FAILED oversized transient did not use an exact pool\n");
 			status = 1;
@@ -204,6 +205,18 @@ int main() {
 			status = 1;
 		}
 #endif
+		constexpr uint64_t PressureSets = 4;
+		for (uint64_t i = 1; i < PressureSets; ++i) {
+			if (!heap.Commit(layout)) {
+				std::fprintf(stderr, "kyty_shim_descriptor_pool_oversize: FAILED exact pool for pressure probe\n");
+				status = 1;
+				break;
+			}
+		}
+		if (heap.PendingOneShotSampledImagesUnderPressure() != PressureSets * OversizeCount) {
+			std::fprintf(stderr, "kyty_shim_descriptor_pool_oversize: FAILED unsubmitted exact pools did not signal pressure\n");
+			status = 1;
+		}
 		const auto persistent_set = heap.CommitPersistent(layout);
 		if (!persistent_set) {
 			std::fprintf(stderr,
@@ -220,8 +233,8 @@ int main() {
 			             "kyty_shim_descriptor_pool_oversize: FAILED signalSemaphore\n");
 			status = 1;
 		}
-		heap.TrimCompletedPools();
-		if (DescriptorPoolOversizeTestAccess::OneShots(heap) != 0) {
+		if (heap.PendingOneShotSampledImagesUnderPressure() != 0 ||
+		    DescriptorPoolOversizeTestAccess::OneShots(heap) != 0) {
 			std::fprintf(stderr, "kyty_shim_descriptor_pool_oversize: FAILED completed exact pool was retained\n");
 			status = 1;
 		}

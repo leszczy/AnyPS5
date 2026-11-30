@@ -2451,6 +2451,18 @@ void RenderExecutor::FlushDeferredDispatchBarrier() {
 
 void RenderExecutor::BeginGuestOperation(uint32_t queue, bool dispatch, bool draw,
                                          bool guest_sync) {
+	auto& descriptors = m_context.GetDescriptorHeap();
+	auto& scheduler   = m_context.GetCommandScheduler();
+	if (const auto pending = descriptors.PendingOneShotSampledImagesUnderPressure(); pending != 0) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-descriptors] retiring one-shot pools at GPU operation boundary, {} sampled images outstanding at tick {}\n",
+		    pending, scheduler.CurrentTick()));
+		FlushDeferredDispatchBarrier();
+		scheduler.Finish();
+		descriptors.TrimCompletedPools();
+		m_shader_write_deferred = false;
+		InvalidateRenderTargetMemo();
+	}
 	if (!draw || guest_sync || queue != m_guest_queue) {
 		if (auto* native_rt = m_context.GetRayTracing(); native_rt != nullptr) {
 			native_rt->NoteGuestOperation();
