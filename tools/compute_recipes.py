@@ -10,6 +10,23 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
+def load_xxh3():
+    configured = os.environ.get("ANYPS5_XXHASH_DLL")
+    if configured:
+        library_path = str(Path(configured).resolve(strict=True))
+    elif os.name == "nt":
+        bundled = Path(__file__).resolve().parents[1] / "build-windows" / "precache-tool" / "xxhash.dll"
+        library_path = str(bundled) if bundled.is_file() else ctypes.util.find_library("xxhash")
+        if not library_path:
+            raise OSError("xxhash.dll was not found. Set ANYPS5_XXHASH_DLL to the built x64 xxHash library.")
+    else:
+        library_path = ctypes.util.find_library("xxhash") or "libxxhash.so.0"
+    function = ctypes.CDLL(library_path).XXH3_64bits
+    function.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+    function.restype = ctypes.c_uint64
+    return function
+
+
 def code_index(path):
     records = {}
     with path.open("rb") as stream:
@@ -110,14 +127,25 @@ def scan(path, index, hash_code, stages, recipes, pairs=None, discovered=None):
                     recipes.add((digest, *recipe))
 
 
+def compress_discovered_code(code):
+    if os.name == "nt":
+        try:
+            from compression import zstd
+        except ImportError:
+            pass
+        else:
+            return zstd.compress(code, level=3)
+    return subprocess.run(["zstd", "-q", "-c", f"--stream-size={len(code)}"],
+                          input=code, stdout=subprocess.PIPE, check=True).stdout
+
+
 def write_discovered_store(path, discovered):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         temp = Path(out.name)
         try:
             out.write(struct.pack("<Q", 0x3145444F4359544B))
             for digest, code in sorted(discovered.items()):
-                frame = subprocess.run(["zstd", "-q", "-c", f"--stream-size={len(code)}"],
-                                       input=code, stdout=subprocess.PIPE, check=True).stdout
+                frame = compress_discovered_code(code)
                 out.write(struct.pack("<QII", digest, len(code) // 4, len(frame)))
                 out.write(frame)
             out.flush()
@@ -142,10 +170,7 @@ def main():
     outputs = [p.resolve() for p in [args.output, args.discovered_store] if p is not None]
     if any(p in inputs for p in outputs) or len(set(outputs)) != len(outputs):
         parser.error("each output must be distinct from all other paths")
-    lib = ctypes.CDLL(ctypes.util.find_library("xxhash") or "libxxhash.so.0")
-    hash_code = lib.XXH3_64bits
-    hash_code.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
-    hash_code.restype = ctypes.c_uint64
+    hash_code = load_xxh3()
     index = code_index(args.store)
     stages = defaultdict(set)
     recipes = set()

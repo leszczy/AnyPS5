@@ -1,6 +1,4 @@
 import argparse
-import ctypes
-import ctypes.util
 import json
 import mmap
 from pathlib import Path
@@ -8,7 +6,7 @@ import re
 import struct
 import sys
 
-from compute_recipes import HEADER_MAGIC, code_index, shader_record
+from compute_recipes import HEADER_MAGIC, code_index, load_xxh3, shader_record
 from nid_names import compute_nid
 from unwrap_self import PT_DYNAMIC, PT_LOAD, Refused, parse_elf_at
 
@@ -170,9 +168,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True, help="new binding map for compute_recipes.py --bindings")
     args = parser.parse_args(argv)
     try:
-        hash_code = ctypes.CDLL(ctypes.util.find_library("xxhash") or "libxxhash.so.0").XXH3_64bits
-        hash_code.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        hash_code.restype = ctypes.c_uint64
+        hash_code = load_xxh3()
         tables, calls = discover(args.image, code_index(args.store), hash_code)
         pairs = sorted(tables | calls)
         with args.output.open("x", encoding="ascii") as output:

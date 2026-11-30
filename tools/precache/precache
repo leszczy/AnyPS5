@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 import ctypes
 import ctypes.util
-import fcntl
+import hashlib
 import json
 import mmap
 import os
@@ -12,8 +14,42 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter, defaultdict
+from itertools import islice
 from pathlib import Path
+
+
+def windows_available_memory():
+    from ctypes import wintypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [('length', wintypes.DWORD), ('load', wintypes.DWORD),
+                    *[(name, ctypes.c_uint64) for name in ('total_physical', 'available_physical',
+                      'total_commit', 'available_commit', 'total_virtual', 'available_virtual', 'reserved')]]
+
+    status = MemoryStatus(length=ctypes.sizeof(MemoryStatus))
+    query = ctypes.WinDLL('kernel32', use_last_error=True).GlobalMemoryStatusEx
+    query.argtypes = (ctypes.POINTER(MemoryStatus),)
+    query.restype = wintypes.BOOL
+    if not query(ctypes.byref(status)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return min(status.available_physical, status.available_commit) / 2**30
+
+
+@contextmanager
+def gpu_lock(path):
+    with path.open('a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 def run_guarded(command, work, log, payload=None, env=None):
@@ -21,6 +57,22 @@ def run_guarded(command, work, log, payload=None, env=None):
         if payload:
             source.write(payload)
             source.seek(0)
+        if os.name == 'nt':
+            while windows_available_memory() < 12:
+                time.sleep(1)
+            with subprocess.Popen(command, cwd=work, stdin=source, stdout=log, stderr=subprocess.STDOUT,
+                                  env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) as proc:
+                try:
+                    return proc.wait()
+                except KeyboardInterrupt:
+                    marker = env.get('KYTY_PRECACHE_STOP_MARKER') if env else None
+                    if marker is not None:
+                        Path(marker).touch()
+                        return proc.wait()
+                    raise
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
         with subprocess.Popen(command, cwd=work, stdin=source, stdout=log, stderr=subprocess.STDOUT,
                               env=env, start_new_session=True) as proc:
             stopped = False
@@ -56,11 +108,45 @@ def read_recipes(path, selection):
 
 
 def zstd_decoder():
-    zstd = ctypes.CDLL(ctypes.util.find_library('zstd'))
-    decompress = zstd.ZSTD_decompress
-    decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+    if os.name == 'nt':
+        try:
+            from compression import zstd
+        except ImportError:
+            zstd = None
+
+        if zstd is not None:
+            def decode_python(frame, size):
+                decompressor = zstd.ZstdDecompressor()
+                try:
+                    result = decompressor.decompress(frame, max_length=size + 1)
+                except zstd.ZstdError as error:
+                    raise ValueError('unreadable Zstandard frame') from error
+                if len(result) != size or not decompressor.eof or decompressor.unused_data:
+                    raise ValueError('unreadable Zstandard frame')
+                return result
+
+            return decode_python
+    library = ctypes.util.find_library('zstd') or ctypes.util.find_library('libzstd')
+    if not library:
+        raise OSError('Zstandard is required. Use Python 3.14+ on Windows or install libzstd.')
+    decompress = ctypes.CDLL(library).ZSTD_decompress
+    decompress.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t)
     decompress.restype = ctypes.c_size_t
-    return decompress
+
+    def decode_native(frame, size):
+        result = ctypes.create_string_buffer(size)
+        if decompress(result, size, frame, len(frame)) != size:
+            raise ValueError('unreadable Zstandard frame')
+        return result.raw
+
+    return decode_native
+
+
+def recipe_environment(binary):
+    sibling = binary.resolve().with_name('xxhash.dll')
+    if os.name == 'nt' and 'ANYPS5_XXHASH_DLL' not in os.environ and sibling.is_file():
+        return dict(os.environ, ANYPS5_XXHASH_DLL=str(sibling))
+    return None
 
 
 def inventory(args, binary):
@@ -71,9 +157,11 @@ def inventory(args, binary):
     tools = Path(__file__).resolve().parents[1]
     store = args.output / 'shaders.code'
     bindings = list(args.bindings)
+    env = recipe_environment(binary)
     for number, image in enumerate(args.auto_bindings):
         mapping = args.output / f'elf-bindings-{number}.map'
-        extract = subprocess.run([sys.executable, tools / 'kyty_elf_shader_bindings.py', image, store, '--output', mapping])
+        extract = subprocess.run([sys.executable, tools / 'kyty_elf_shader_bindings.py', image, store, '--output', mapping],
+                                 env=env)
         if extract.returncode != 0:
             return extract.returncode
         bindings.append((image, mapping))
@@ -81,14 +169,14 @@ def inventory(args, binary):
                '--output', args.output / 'compute-recipes.txt']
     for image, mapping in bindings:
         command.extend(('--bindings', image, mapping))
-    recipes = subprocess.run(command)
+    recipes = subprocess.run(command, env=env)
     if recipes.returncode != 0 or args.graphics_bundle is None:
         return recipes.returncode
     graphics = [sys.executable, tools / 'graphics-precache/bundle.py', args.graphics_bundle,
                 '--output', args.output / 'graphics-passes.json']
     for image in dict.fromkeys(image for image, _ in bindings):
         graphics.extend(('--embedded-image', image))
-    return subprocess.run(graphics).returncode
+    return subprocess.run(graphics, env=env).returncode
 
 
 def existing_compute_programs(paths):
@@ -147,59 +235,178 @@ def select_compute_programs(args):
     return 0
 
 
+def compute_inputs(data, recipes, deferred_programs):
+    offset = 8
+    deferred = []
+    while recipes and offset < len(data):
+        if len(data) - offset < 16:
+            raise ValueError('truncated code record')
+        digest, words, compressed = struct.unpack_from('<QII', data, offset)
+        start = offset + 16
+        end = start + compressed
+        if not words or not compressed or end > len(data):
+            raise ValueError('invalid code record')
+        offset = end
+        variants = recipes.pop(digest, None)
+        if variants is not None:
+            if words > 16 * 1024 * 1024:
+                raise ValueError('oversized shader')
+            item = digest, words, start, end, variants
+            if digest in deferred_programs:
+                deferred.append(item)
+            else:
+                yield item
+    yield from deferred
+
+
+def completed_recipes(root):
+    with (root / 'results.tsv').open(encoding='ascii') as stream:
+        complete = {}
+        for line in stream:
+            if not line.endswith('\n'):
+                continue
+            digest, index, status = line.split()
+            if status == '0':
+                complete[(int(digest, 16), int(index))] = root / f'{digest}-{index}'
+    reused = root / 'reused.tsv'
+    if reused.is_file():
+        with reused.open(encoding='utf-8') as stream:
+            for line in stream:
+                if not line.endswith('\n'):
+                    continue
+                digest, index, source = line.rstrip('\n').split('\t', maxsplit=2)
+                key = int(digest, 16), int(index)
+                if key in complete:
+                    complete[key] = Path(source)
+    return complete
+
+
+def input_fingerprint(paths):
+    result = {}
+    for name, path in paths.items():
+        if path is None:
+            continue
+        digest = hashlib.sha256()
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(block)
+        result[name] = digest.hexdigest()
+    return result
+
+
+def recipe_manifest(work, digest, recipe):
+    text = (work / 'compute.kpm').read_text(encoding='ascii')
+    header, *lines = text.splitlines()
+    group = 't=' + ','.join(map(str, recipe[:3]))
+    code = f'code={digest:016x}'
+    if header != '# kyty pipeline manifest v1' or not lines or not text.endswith('\n'):
+        raise ValueError(f'invalid generated manifest in {work}')
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != 'M' or parts[2] != 'cs' or code not in parts or group not in parts:
+            raise ValueError(f'generated manifest in {work} has the wrong compute recipe')
+    return lines
+
+
+def prepare_compute_input(item, data, root, command, decompress, resume, previous_successes):
+    digest, words, start, end, variants = item
+    code = None
+    modules = set()
+    outcomes = []
+    for index, recipe in enumerate(sorted(variants)):
+        name = f'{digest:016x}-{index}'
+        if resume is not None:
+            key = digest, index
+            old_work = resume / name
+            source = previous_successes.get(key)
+            if source is None and old_work.is_dir():
+                source = completed_recipes(resume).get(key)
+            if source is not None:
+                modules.update(recipe_manifest(source, digest, recipe))
+                outcomes.append((0, source))
+                continue
+        if code is None:
+            code = decompress(data[start:end], 4 * words)
+        work = root / name
+        work.mkdir()
+        with (work / 'translate.log').open('wb') as log:
+            payload = struct.pack('<Q8I', digest, *recipe, words) + code
+            status = run_guarded(command, work, log, payload)
+        outcomes.append((status, None))
+        if status == 0:
+            modules.update(recipe_manifest(work, digest, recipe))
+    return digest, start, end, outcomes, modules
+
+
+def compute_results(translate, inputs, jobs):
+    if jobs == 1:
+        yield from map(translate, inputs)
+        return
+    items = iter(inputs)
+    with ThreadPoolExecutor(max_workers=jobs) as executor:
+        pending = {executor.submit(translate, item) for item in islice(items, jobs)}
+        while pending:
+            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for item in islice(items, len(finished)):
+                pending.add(executor.submit(translate, item))
+            for result in finished:
+                yield result.result()
+
+
 def prepare(args, binary):
     selected = set(args.select.read_text().split()) if args.select else None
     recipes = read_recipes(args.recipes, selected)
     if not recipes or selected is not None and len(recipes) != len(selected):
         raise ValueError('missing selected recipes')
+    resume = args.resume.resolve(strict=True) if args.resume else None
+    fingerprints = input_fingerprint({'tool': binary, 'store': args.store, 'recipes': args.recipes,
+                                      'selection': args.select, 'signatures': args.signatures})
+    previous = {}
+    deferred = set()
+    if resume is not None:
+        saved = resume / 'preparation-inputs.json'
+        if saved.is_file() and json.loads(saved.read_text()) != fingerprints:
+            raise ValueError('resume input or tool changed')
+        if not saved.is_file():
+            print('No input hashes in the previous workspace; only validated success receipts will be reused.',
+                  file=sys.stderr, flush=True)
+        previous = completed_recipes(resume)
+        for started in resume.iterdir():
+            match = re.fullmatch(r'([0-9a-f]{16})-(\d+)', started.name)
+            if match and (int(match[1], 16), int(match[2])) not in previous:
+                deferred.add(int(match[1], 16))
     root = Path(tempfile.mkdtemp(prefix='compute-', dir=binary.parent))
     print(root, flush=True)
+    (root / 'preparation-inputs.json').write_text(json.dumps(fingerprints, indent=2) + '\n', encoding='ascii')
     cache = root / '_PipelineCache'
     cache.mkdir()
     modules = set()
     counts = Counter()
+    code_ranges = []
     decompress = zstd_decoder()
+    command = [binary, '--prepare-compute']
+    if args.signatures:
+        command.append(args.signatures.resolve(strict=True))
     with args.store.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data, \
-         (cache / args.store.name).open('xb') as store, (root / 'results.tsv').open('w', buffering=1) as report:
+         (cache / args.store.name).open('xb') as store, (root / 'results.tsv').open('w', buffering=1) as report, \
+         (root / 'reused.tsv').open('w', encoding='utf-8', buffering=1) as reused:
         if data[:8] != struct.pack('<Q', 0x3145444F4359544B):
             raise ValueError('invalid code store')
         store.write(data[:8])
-        offset = 8
-        while recipes and offset < len(data):
-            digest, words, compressed = struct.unpack_from('<QII', data, offset)
-            start = offset + 16
-            end = start + compressed
-            if not words or not compressed or end > len(data):
-                raise ValueError('invalid code record')
-            offset = end
-            variants = recipes.pop(digest, None)
-            if variants is None:
-                continue
-            if words > 16 * 1024 * 1024:
-                raise ValueError('oversized shader')
-            code = ctypes.create_string_buffer(4 * words)
-            if decompress(code, len(code), data[start:end], compressed) != len(code):
-                raise ValueError('corrupt code')
-            keep = False
-            for index, recipe in enumerate(sorted(variants)):
-                work = root / f'{digest:016x}-{index}'
-                work.mkdir()
-                with (work / 'translate.log').open('wb') as log:
-                    payload = struct.pack('<Q8I', digest, *recipe, words) + code.raw
-                    command = [binary, '--prepare-compute']
-                    if args.signatures:
-                        command.append(args.signatures.resolve(strict=True))
-                    status = run_guarded(command, work, log, payload)
+        def translate(item):
+            return prepare_compute_input(item, data, root, command, decompress, resume, previous)
+        for digest, start, end, outcomes, prepared in compute_results(
+                translate, compute_inputs(data, recipes, deferred), args.jobs):
+            for index, (status, source) in enumerate(outcomes):
                 counts[status] += 1
+                if source is not None:
+                    print(f'{digest:016x}', index, source, sep='\t', file=reused)
                 print(f'{digest:016x}', index, status, sep='\t', file=report)
-                if status == 0:
-                    header, *lines = (work / 'compute.kpm').read_text().splitlines()
-                    if header != '# kyty pipeline manifest v1' or not lines or not all(x.startswith('M ') for x in lines):
-                        raise ValueError('invalid generated manifest')
-                    modules.update(lines)
-                    keep = True
-            if keep:
-                store.write(data[start-16:end])
+            if prepared:
+                modules.update(prepared)
+                code_ranges.append((start, end))
+        for start, end in sorted(code_ranges):
+            store.write(data[start-16:end])
     if recipes:
         raise ValueError(f'{len(recipes)} code records unavailable')
     manifest = cache / (args.store.stem + '.compute.kpm')
@@ -238,9 +445,9 @@ def excluded_device(policy_path, cache):
                 if not 0 < compressed < 256 * 1024**2 or not 13 <= size < 1024**3:
                     raise ValueError('invalid shader store frame')
                 data = stream.read(compressed)
-                raw = ctypes.create_string_buffer(size)
-                if len(data) != compressed or decompress(raw, size, data, compressed) != size:
+                if len(data) != compressed:
                     raise ValueError('unreadable shader store frame')
+                raw = decompress(data, size)
                 kind, stage, program = struct.unpack_from('<BIQ', raw)
                 if kind == 0 and stage == 3 and f'{program:016x}' in denied:
                     return key
@@ -265,8 +472,7 @@ def driver(args, binary):
     workers = args.jobs + 2
     env.update(KYTY_PRECACHE_CPUS=str(2 * workers), KYTY_PRECACHE_DRIVER_JOBS=str(args.jobs),
                __GL_SHADER_DISK_CACHE_PATH=str(cache), MESA_SHADER_CACHE_DIR=str(cache), XDG_CACHE_HOME=str(cache))
-    with args.gpu_lock.open('a') as lock, (root / 'driver.log').open('ab') as log:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with gpu_lock(args.gpu_lock), (root / 'driver.log').open('ab') as log:
         input_dirs = [manifest.parent]
         if env.get('KYTY_RT_STATS', '0') not in ('', '0') and env.get('KYTY_NATIVE_RT') != '0':
             profile = manifest.parent / 'rt-stats'
@@ -275,7 +481,10 @@ def driver(args, binary):
                 target = profile / source.name
                 if source.is_file():
                     try:
-                        target.symlink_to(Path('..') / source.name)
+                        if os.name == 'nt':
+                            os.link(source, target)
+                        else:
+                            target.symlink_to(Path('..') / source.name)
                     except FileExistsError:
                         pass
             input_dirs.append(profile)
@@ -290,12 +499,18 @@ def driver(args, binary):
                     if device:
                         command.extend(['--exclude-device', device])
                         break
+        if os.name == 'nt':
+            with tempfile.TemporaryDirectory(dir=root) as control:
+                env['KYTY_PRECACHE_STOP_MARKER'] = str(Path(control) / 'stop')
+                return run_guarded(command, root, log, env=env)
         return run_guarded(command, root, log, env=env)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--binary', type=Path, default=Path(__file__).resolve().parents[2] / 'build-kyty/precache-tool/kyty_precache')
+    binary_path = ('build-windows/precache-tool/kyty_precache.exe' if os.name == 'nt'
+                   else 'build-kyty/precache-tool/kyty_precache')
+    parser.add_argument('--binary', type=Path, default=Path(__file__).resolve().parents[2] / binary_path)
     commands = parser.add_subparsers(dest='command', required=True)
     scan = commands.add_parser('inventory', help='scan title files and derive compute recipes without starting the title')
     scan.add_argument('assets', type=Path)
@@ -321,6 +536,8 @@ def main():
     prep.add_argument('recipes', type=Path)
     prep.add_argument('--select', type=Path)
     prep.add_argument('--signatures', type=Path)
+    prep.add_argument('--jobs', type=int, default=1, help='maximum simultaneous CPU recipe translations')
+    prep.add_argument('--resume', type=Path, help='reuse successful recipes for identical inputs from a prior compute-* directory')
     graphics = commands.add_parser('prepare-graphics', help='prepare generic graphics modules and pipeline signatures')
     graphics.add_argument('store', type=Path)
     graphics.add_argument('signatures', type=Path)
@@ -343,7 +560,10 @@ def main():
             select.error(str(error))
     if args.command == 'prepare-graphics':
         script = Path(__file__).resolve().parents[1] / 'graphics-precache/generic.py'
-        return subprocess.run([sys.executable, script, args.store, args.signatures, args.output]).returncode
+        return subprocess.run([sys.executable, script, args.store, args.signatures, args.output],
+                              env=recipe_environment(args.binary)).returncode
+    if args.command == 'prepare' and args.jobs <= 0:
+        prep.error('--jobs must be positive')
     binary = args.binary.resolve(strict=True)
     if args.command == 'inventory':
         return inventory(args, binary)

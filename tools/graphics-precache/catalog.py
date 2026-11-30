@@ -1,18 +1,14 @@
 import argparse
-import ctypes
-import ctypes.util
 import json
 import mmap
 import struct
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
 
-def xxhash():
-    function = ctypes.CDLL(ctypes.util.find_library("xxhash")).XXH3_64bits
-    function.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
-    function.restype = ctypes.c_uint64
-    return function
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from compute_recipes import load_xxh3 as xxhash
 
 
 def store_index(path):
