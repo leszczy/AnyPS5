@@ -640,6 +640,8 @@ private:
 		size_t                     served_module = SIZE_MAX;
 		uint64_t                   served_logged = 0;
 		std::vector<uint64_t>      unserved_logged;
+		bool                       runtime_table_route_logged = false;
+		bool                       runtime_table_refusal_logged = false;
 		uint32_t                   fallback_wait  = 0;
 		bool                       fallback_known = false;
 		std::optional<ShaderRecompiler::IR::ResourceSpecialization> fallback_shape;
@@ -827,7 +829,8 @@ private:
 	                               uint32_t push_data_cursor, const ShaderModule* exact, bool ahead,
 	                               bool rematerialize = false, const ShaderRecompiler::IR::SrtRuntime* runtime = nullptr);
 	ShaderModule* ServeComputeVariant(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
-	                                  uint32_t push_data_cursor, const ShaderModule* exact);
+	                                  uint32_t push_data_cursor, const ShaderModule* exact,
+	                                  bool prefer_runtime_tables = false);
 	void          SpecializeComputeVariant(const ProgramKey& key, Program& program, const ShaderParams& params,
 	                                       const ShaderComputeInputInfo&                       input_info,
 	                                       const ShaderRecompiler::IR::ResourceSpecialization& specialization,

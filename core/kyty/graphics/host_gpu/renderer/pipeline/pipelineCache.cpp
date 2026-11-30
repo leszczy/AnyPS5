@@ -1449,6 +1449,21 @@ bool ShaderVariantLog() {
 	return on;
 }
 
+bool PreferRuntimeComputeTables(const GraphicContext& graphics, const ShaderModule& exact) {
+#if defined(_WIN32)
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PREFER_LARGE_COMPUTE_RUNTIME_TABLES");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return enabled && graphics.runtime_table_limit != 0u &&
+	       SampledDescriptorDemandOf(std::array {&exact}).sampled_images >= ShaderRecompiler::IR::MaxIndirectDescriptorProbes;
+#else
+	(void)graphics;
+	(void)exact;
+	return false;
+#endif
+}
+
 void LogRuntimePipelineMiss(const char* kind, const char* route, uint64_t variant, uint64_t shader) {
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::PipelinesMissed);
 	if (!ShaderVariantLog()) return;
@@ -1567,7 +1582,8 @@ size_t PipelineCache::FindReadyComputeVariant(const Program& program,
 }
 
 ShaderModule* PipelineCache::ServeComputeVariant(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
-                                                 uint32_t push_data_cursor, const ShaderModule* exact) {
+                                                 uint32_t push_data_cursor, const ShaderModule* exact,
+                                                 bool prefer_runtime_tables) {
 	ShaderRecompiler::IR::ClearServeRefusal();
 	t_compute_serve_miss = {};
 	const auto& plan = program.resource_plan;
@@ -1583,16 +1599,59 @@ ShaderModule* PipelineCache::ServeComputeVariant(Program& program, const ShaderR
 		}
 		return nullptr;
 	};
-	const auto states = ComputeModuleStates(program);
+	auto states = ComputeModuleStates(program);
 	const auto probe  = ComputeModuleProbeOf(program, false);
+	if (prefer_runtime_tables) {
+		for (size_t index = 0; index < states.size(); ++index) {
+			const auto* candidate = &program.modules[index];
+			if (!candidate->info.bindings.UsesRuntimeTables() ||
+			    SampledDescriptorDemandOf(std::array<const ShaderModule*, 1> {candidate}).sampled_images >=
+			        ShaderRecompiler::IR::MaxIndirectDescriptorProbes / 2u) {
+				states[index].shared = true;
+			}
+		}
+	}
 	size_t exact_index = SIZE_MAX;
 	for (size_t index = 0; exact != nullptr && index < program.modules.size(); ++index) {
 		if (&program.modules[index] == exact) exact_index = index;
 	}
+	auto routed_resources = prefer_runtime_tables ? program.resources : ShaderRecompiler::IR::ResourceSnapshot {};
+	auto& resources       = prefer_runtime_tables ? routed_resources : program.resources;
 	const auto choice = ShaderRecompiler::IR::ServeComputeDispatch(plan, states, exact_index, program.served_module,
-	                                                               program.call_source != nullptr, program.resources,
+	                                                               program.call_source != nullptr, resources,
 	                                                               program.specialization, runtime, push_data_cursor,
 	                                                               &probe);
+	if (prefer_runtime_tables) {
+		uint32_t table_slots = 0;
+		if (choice.index != SIZE_MAX) {
+			auto& best = program.modules[choice.index];
+			std::vector<ShaderRecompiler::IR::RuntimeTableRange> ranges;
+			table_slots = ShaderRecompiler::IR::RuntimeTableRanges(best.info.info.images, resources, ranges);
+			if (table_slots <= m_graphics.runtime_table_limit &&
+			    std::ranges::all_of(ranges, [](const auto& range) {
+				    return range.count <= ShaderRecompiler::IR::MaxIndirectDescriptorProbes;
+			    })) {
+				if (!program.runtime_table_route_logged) {
+					program.runtime_table_route_logged = true;
+					PipelineCacheLog("[kyty-compute-table-route] selected shader={:016x} exact={:016x} "
+					                 "runtime={:016x} slots={}", plan.shader_hash, exact->id, best.id, table_slots);
+				}
+				program.resources     = std::move(routed_resources);
+				program.served_module = choice.index;
+				return &best;
+			}
+		}
+		if (!program.runtime_table_refusal_logged) {
+			program.runtime_table_refusal_logged = true;
+			const auto reason = choice.index == SIZE_MAX
+			                        ? DescribeComputeServeMiss({.shader = plan.shader_hash, .align = choice.align,
+			                                                    .rebind = choice.rebind})
+			                        : std::string("native table limit");
+			PipelineCacheLog("[kyty-compute-table-route] kept-exact shader={:016x} exact={:016x} slots={}/{} {}",
+			                 plan.shader_hash, exact->id, table_slots, m_graphics.runtime_table_limit, reason);
+		}
+		return nullptr;
+	}
 	if (choice.index == SIZE_MAX) return unserved(choice.align, choice.rebind);
 	const auto best_index = choice.index;
 	auto* best = &program.modules[best_index];
@@ -1933,6 +1992,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					cached.fallback_known = true;
 				} else {
 					cached.fallback_wait = 64u;
+				}
+			}
+			if (generic && cached.call_source == nullptr && module != nullptr && PreferRuntimeComputeTables(m_graphics, *module)) {
+				if (auto* served = ServeComputeVariant(cached, runtime, push_data_cursor, module, true)) {
+					return bind(*served);
 				}
 			}
 			if (generic && module != nullptr && !ComputePipelineReady(*module)) {
@@ -3072,6 +3136,11 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	}
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		const auto* exact = module != modules.end() ? &*module : nullptr;
+		if (exact != nullptr && program->call_source == nullptr && ShaderRecompiler::IR::GenericComputeVariants() &&
+		    PreferRuntimeComputeTables(m_graphics, *exact)) {
+			ahead.reads.Fail(AheadRefusal::Variant);
+			return nullptr;
+		}
 		if (ShaderRecompiler::IR::GenericComputeVariants() && (exact == nullptr || !ComputePipelineReady(*exact, true)) &&
 		    (FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true) != SIZE_MAX ||
 		     FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true, true) != SIZE_MAX)) {
