@@ -198,6 +198,20 @@ GuestGpu::~GuestGpu() {
 	Shutdown();
 }
 
+void GuestGpu::DrainSubmissionsForShutdown() {
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		m_accepting_submissions = false;
+#if defined(ANYPS5_KYTY)
+		m_hold.store(false, std::memory_order_release);
+#endif
+		m_work_epoch.fetch_add(1, std::memory_order_release);
+		m_work_available.SignalAll();
+	}
+	StopSubmitAhead();
+	WaitForIdle();
+}
+
 void GuestGpu::Shutdown() {
 	std::lock_guard shutdown_lock(m_shutdown_mutex);
 	if (m_shutdown_complete) {
@@ -1945,7 +1959,7 @@ void CommandProcessor::ExecuteDmaData(bool dst_gds, uint64_t dst_address_or_offs
 
 void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
-	EXIT_IF(!m_accepting);
+	EXIT_IF(!m_accepting || !m_accepting_submissions);
 	if (submission.queue_id == 0 && submission.type == SubmissionType::Commands) {
 		if (Scout::Running()) {
 			submission.scout_sequence = ++m_scout_sequence;

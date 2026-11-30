@@ -95,9 +95,24 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 	m_gpu       = std::make_unique<GuestGpu>(*this);
 }
 
-void RenderContext::ShutdownGpu() {
-	if (m_gpu == nullptr) {
-		return;
+bool RenderContext::ShutdownGpu(bool closing_process) {
+	if (closing_process && !CloseGuestMemory()) return false;
+	if (m_gpu == nullptr) return true;
+	m_pipeline_cache.CancelCompileWaits();
+	m_gpu->DrainSubmissionsForShutdown();
+	m_pipeline_cache.StopCompileWorkers();
+	if (closing_process) {
+		m_gpu->SendCommandSync([this] {
+			if (m_command_scheduler.Active()) m_command_scheduler.Finish();
+		});
+		m_command_scheduler.DrainPriorityOperations();
+		std::unique_lock faults(m_fault_mutex, std::defer_lock);
+		if (!faults.try_lock_for(std::chrono::seconds(2))) {
+			std::fprintf(stderr, "[kyty] GPU shutdown: a page fault was still inside the renderer after 2 s; leaving the GPU running until process exit\n");
+			std::fflush(stderr);
+			return false;
+		}
+		m_faults_closed.store(true, std::memory_order_release);
 	}
 	m_gpu->Shutdown();
 	if (m_frame_gpu_timer != nullptr) m_frame_gpu_timer->Stop();
@@ -112,6 +127,8 @@ void RenderContext::ShutdownGpu() {
 	m_video_out = nullptr;
 	m_render_executor.ReportThin();
 	m_pipeline_cache.FlushManifestRecording();
+	if (closing_process) m_pipeline_cache.Save();
+	return true;
 }
 
 bool RenderContext::CloseGuestMemory() {
@@ -136,6 +153,7 @@ void RenderContext::ReleaseDeviceMemory() {
 		return;
 	}
 	if (m_device_released.exchange(true, std::memory_order_acq_rel)) return;
+	m_faults_closed.store(true, std::memory_order_release);
 	const auto start = Clock::now();
 	m_buffer_cache.GetGuestMirror()->WaitIdle();
 	const auto idle  = m_graphics.device.waitIdle();
@@ -172,10 +190,10 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
 	constexpr uint64_t fault_size = 1;
 	std::shared_lock teardown(m_fault_mutex);
-	if (m_device_released.load(std::memory_order_acquire)) {
+	if (m_faults_closed.load(std::memory_order_acquire)) {
 		teardown.unlock();
 		if (!GuestRange {fault_vaddr, fault_size}.Valid() || !m_page_manager.IsWatched(fault_vaddr)) return false;
-		for (;;) m_device_released.wait(true, std::memory_order_relaxed);
+		for (;;) m_faults_closed.wait(true, std::memory_order_relaxed);
 	}
 	if (access == PageFaultAccess::Execute && LibKernel::Memory::IsGuestExecutable(fault_vaddr) &&
 	    m_page_manager.AllowExecute(fault_vaddr)) {

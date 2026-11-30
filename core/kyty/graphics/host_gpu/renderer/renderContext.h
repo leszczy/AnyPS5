@@ -55,8 +55,7 @@ public:
 	[[nodiscard]] GraphicContext&           GetGraphics() const noexcept { return m_graphics; }
 	void NoteFirstGuestCommand(bool compute);
 	void                                    InitializeGpu(VideoOut::VideoOutDriver* video_out);
-	void                                    ShutdownGpu();
-	bool                                    CloseGuestMemory();
+	bool                                    ShutdownGpu(bool closing_process = false);
 	void                                    ReleaseDeviceMemory();
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
@@ -154,6 +153,7 @@ private:
 		int                                 event_id = 0;
 	};
 
+	bool CloseGuestMemory();
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&           m_graphics;
@@ -176,6 +176,7 @@ private:
 	std::shared_timed_mutex   m_teardown_mutex;
 	std::shared_timed_mutex   m_fault_mutex;
 	std::atomic<bool>         m_memory_closed {false};
+	std::atomic<bool>         m_faults_closed {false};
 	std::atomic<bool>         m_device_released {false};
 	RangeSet                  m_mapped_ranges;
 	uint64_t                  m_mapped_ranges_version = 0;

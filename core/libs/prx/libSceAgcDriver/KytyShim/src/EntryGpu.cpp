@@ -296,9 +296,7 @@ void StopGpu() {
     std::exception_ptr failure;
     auto thread = Libc::StartHostThread([&failure, renderer] {
         try {
-            const bool closed = renderer->CloseGuestMemory();
-            renderer->ShutdownGpu();
-            if (closed) renderer->ReleaseDeviceMemory();
+            if (renderer->ShutdownGpu(true)) renderer->ReleaseDeviceMemory();
         } catch (...) {
             failure = std::current_exception();
         }

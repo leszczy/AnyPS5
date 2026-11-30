@@ -490,6 +490,7 @@ public:
 	bool WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done, uint32_t& total,
 	                            bool& memory_paused, std::string* strict_failure = nullptr);
 	void FlushManifestRecording();
+	void StopCompileWorkers();
 	void StopManifestAdmission();
 	void CancelCompileWaits();
 	void CancelCompileWaitsOn(std::stop_token stop);
@@ -727,6 +728,7 @@ private:
 	};
 	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
 	std::optional<std::stop_callback<std::function<void()>>> m_cancel_on_stop;
+	bool m_compile_workers_stopped = false;
 	bool CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                             const std::array<const ShaderModule*, 4>& stages);
 	CacheMap<uint64_t, Pipeline>                                     m_compute_pipelines;

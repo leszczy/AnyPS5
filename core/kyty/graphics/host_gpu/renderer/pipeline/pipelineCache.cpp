@@ -2360,9 +2360,9 @@ void PipelineCache::CancelCompileWaitsOn(std::stop_token stop) {
 	m_cancel_on_stop.emplace(std::move(stop), std::function<void()>([this] { CancelCompileWaits(); }));
 }
 
-PipelineCache::~PipelineCache() {
+void PipelineCache::StopCompileWorkers() {
+	if (m_compile_workers_stopped) return;
 	m_walker_warmer.reset();
-	LogSrtWalkers("at the end of the session");
 	m_cancel_on_stop.reset();
 	CancelCompileWaits();
 	m_foreground_compile.Join();
@@ -2380,8 +2380,16 @@ PipelineCache::~PipelineCache() {
 	CloseManifest();
 	StopAsyncPipelines();
 #if defined(ANYPS5_KYTY)
+	if (m_libraries != nullptr) m_libraries->Stop();
+#endif
+	m_compile_workers_stopped = true;
+}
+
+PipelineCache::~PipelineCache() {
+	StopCompileWorkers();
+	LogSrtWalkers("at the end of the session");
+#if defined(ANYPS5_KYTY)
 	if (m_libraries != nullptr) {
-		m_libraries->Stop();
 		for (const auto& optimized: m_libraries->TakeOptimized()) {
 			MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
 		}

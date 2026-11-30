@@ -31,6 +31,7 @@ public:
 	~GuestGpu();
 	KYTY_CLASS_NO_COPY(GuestGpu);
 
+	void               DrainSubmissionsForShutdown();
 	void               Shutdown();
 	[[nodiscard]] bool IsStopping();
 	void               SendCommand(Common::UniqueFunction<void>&& command);
@@ -138,6 +139,7 @@ private:
 	bool                                           m_processing        = false;
 	bool                                           m_label_progress    = false;
 	bool                                           m_accepting         = true;
+	bool                                           m_accepting_submissions = true;
 	bool                                           m_stopping          = false;
 	bool                                           m_shutdown_complete = false;
 #if defined(ANYPS5_KYTY)

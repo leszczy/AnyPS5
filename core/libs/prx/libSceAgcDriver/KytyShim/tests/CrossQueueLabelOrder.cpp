@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -476,6 +477,24 @@ const char* ProbeRendererShutdown(GraphicContext& graphics) {
 	return nullptr;
 }
 
+const char* ProbeProcessRendererShutdown(GraphicContext& graphics) {
+	RenderContext renderer(graphics);
+	renderer.InitializeGpu(nullptr);
+	auto& gpu = renderer.GetGpu();
+	auto& scheduler = renderer.GetCommandScheduler();
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	std::atomic<bool> completed {false};
+	scheduler.DeferHostOperation([&] {
+		completed.store(&renderer.GetGpu() == &gpu && !gpu.IsStopping(), std::memory_order_release);
+	}, true);
+	if (!renderer.ShutdownGpu(true) || !completed.load(std::memory_order_acquire)) {
+		return "the process shutdown did not finish its pending GPU completion before closing the GPU";
+	}
+	return nullptr;
+}
+
 int RunProbe(const char* name, const char* (*probe)(GraphicContext&)) {
 	try {
 		Common::InitializeThreads();
@@ -509,7 +528,10 @@ extern "C" int RunKytyCrossQueueLabelOrderTest(bool buffer_write_coverage) {
 }
 
 extern "C" int RunKytyRendererShutdownTest() {
-	return RunProbe("kyty_shim_renderer_shutdown", ProbeRendererShutdown);
+	return RunProbe("kyty_shim_renderer_shutdown", [](GraphicContext& graphics) -> const char* {
+		if (const auto* failure = ProbeRendererShutdown(graphics)) return failure;
+		return ProbeProcessRendererShutdown(graphics);
+	});
 }
 
 extern "C" int RunKytyCpuKickTest() {
