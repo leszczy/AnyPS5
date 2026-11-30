@@ -29,6 +29,7 @@ struct PresentationWindow {
     PresentationIdle* idle = nullptr;
     void (*pumpEvents)() = nullptr;
     bool (*recentFlip)() = nullptr;
+    std::uint64_t frameNumber = 0;
 };
 
 }

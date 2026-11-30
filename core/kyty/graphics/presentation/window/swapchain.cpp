@@ -32,7 +32,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -236,11 +238,220 @@ void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColor
 	command.clearColorImage(image.image, vk::ImageLayout::eTransferDstOptimal, &color, 1, &range);
 }
 
+namespace {
+
+class PresentCapture final {
+public:
+	explicit PresentCapture(GraphicContext& graphics): m_graphics(graphics) {
+		const auto* directory = std::getenv("KYTY_PRESENT_CAPTURE_DIR");
+		if (directory == nullptr || *directory == '\0') return;
+		m_directory = directory;
+		std::error_code error;
+		std::filesystem::create_directories(m_directory, error);
+		if (error) {
+			Log::WriteToConsoleAndLog("[kyty-present-capture] cannot create the capture directory\n");
+			m_directory.clear();
+		}
+	}
+
+	~PresentCapture() { ResetBuffer(); }
+	KYTY_CLASS_NO_COPY(PresentCapture);
+
+	bool Enabled() const { return !m_directory.empty(); }
+
+	bool Record(CommandRecorder command, vk::Image image, vk::Format format, vk::Extent2D extent,
+	            bool transfer_supported, uint64_t frame) {
+		if (!Enabled() || frame == 0) return false;
+		if (m_remaining == 0) ReadRequest(frame);
+		if (m_remaining == 0 || frame < m_next_frame) return false;
+		const bool bgra = format == vk::Format::eB8G8R8A8Unorm || format == vk::Format::eB8G8R8A8Srgb;
+		const bool rgba = format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eR8G8B8A8Srgb;
+		if (!transfer_supported || (!bgra && !rgba)) {
+			Cancel("the surface does not support SDR swapchain readback");
+			return false;
+		}
+		const uint64_t pixels = uint64_t {extent.width} * extent.height;
+		if (pixels == 0 || pixels > (128ull << 20u) / 4 || !EnsureBuffer(pixels * 4)) {
+			Cancel("the host-visible frame buffer could not be allocated");
+			return false;
+		}
+		m_bgra = bgra;
+		m_extent = extent;
+		m_bytes = pixels * 4;
+
+		vk::ImageMemoryBarrier2 to_copy {};
+		to_copy.srcStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+		to_copy.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+		to_copy.dstStageMask = vk::PipelineStageFlagBits2::eTransfer;
+		to_copy.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+		to_copy.oldLayout = vk::ImageLayout::ePresentSrcKHR;
+		to_copy.newLayout = vk::ImageLayout::eTransferSrcOptimal;
+		to_copy.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_copy.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_copy.image = image;
+		to_copy.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		vk::DependencyInfo dependency {};
+		dependency.imageMemoryBarrierCount = 1;
+		dependency.pImageMemoryBarriers = &to_copy;
+		command.pipelineBarrier2(dependency);
+
+		vk::BufferImageCopy region {};
+		region.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+		region.imageExtent = {extent.width, extent.height, 1};
+		command.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, vk::Buffer(m_buffer), 1, &region);
+
+		auto to_present = to_copy;
+		to_present.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+		to_present.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+		to_present.dstStageMask = vk::PipelineStageFlagBits2::eAllCommands;
+		to_present.dstAccessMask = vk::AccessFlagBits2::eMemoryRead;
+		to_present.oldLayout = vk::ImageLayout::eTransferSrcOptimal;
+		to_present.newLayout = vk::ImageLayout::ePresentSrcKHR;
+		vk::BufferMemoryBarrier2 to_host {};
+		to_host.srcStageMask = vk::PipelineStageFlagBits2::eTransfer;
+		to_host.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+		to_host.dstStageMask = vk::PipelineStageFlagBits2::eHost;
+		to_host.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+		to_host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		to_host.buffer = vk::Buffer(m_buffer);
+		to_host.size = m_bytes;
+		dependency.pImageMemoryBarriers = &to_present;
+		dependency.bufferMemoryBarrierCount = 1;
+		dependency.pBufferMemoryBarriers = &to_host;
+		command.pipelineBarrier2(dependency);
+		return true;
+	}
+
+	void Finish(CommandScheduler& scheduler, uint64_t tick, uint64_t frame, bool presented) {
+		const auto time = std::chrono::steady_clock::now().time_since_epoch();
+		scheduler.Wait(tick);
+		if (!presented) return;
+		--m_remaining;
+		m_next_frame = frame + std::min<uint64_t>(m_stride, UINT64_MAX - frame);
+		if (vmaInvalidateAllocation(m_graphics.allocator, m_allocation, 0, m_bytes) != VK_SUCCESS) {
+			Cancel("the frame buffer could not be read");
+			return;
+		}
+		const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(time).count();
+		if (!WriteFrame(frame, ns)) Cancel("the captured frame could not be written");
+	}
+
+private:
+	void ReadRequest(uint64_t frame) {
+		const auto path = m_directory / "capture.request";
+		std::ifstream request(path);
+		if (!request.is_open()) return;
+		int64_t count = 0;
+		int64_t stride = 1;
+		const bool has_count = static_cast<bool>(request >> count);
+		request >> std::ws;
+		const bool has_stride = request.eof() || static_cast<bool>(request >> stride);
+		request >> std::ws;
+		const bool valid = has_count && has_stride && request.eof() && count > 0 && count <= 32 &&
+		                   stride > 0 && stride <= UINT32_MAX;
+		request.close();
+		std::error_code error;
+		if (!std::filesystem::remove(path, error)) return;
+		if (!valid) {
+			Cancel("capture.request must contain a frame count from 1 to 32 and an optional positive stride");
+			return;
+		}
+		m_remaining = static_cast<uint32_t>(count);
+		m_stride = static_cast<uint32_t>(stride);
+		m_next_frame = frame;
+	}
+
+	void Cancel(const char* reason) {
+		m_remaining = 0;
+		Log::WriteToConsoleAndLog(fmt::format("[kyty-present-capture] {}\n", reason));
+	}
+
+	bool EnsureBuffer(uint64_t bytes) {
+		if (m_buffer != VK_NULL_HANDLE && m_capacity >= bytes) return true;
+		ResetBuffer();
+		VkBufferCreateInfo buffer {};
+		buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		buffer.size = bytes;
+		buffer.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+		VmaAllocationCreateInfo allocation {};
+		allocation.usage = VMA_MEMORY_USAGE_AUTO;
+		allocation.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+		VmaAllocationInfo info {};
+		if (vmaCreateBuffer(m_graphics.allocator, &buffer, &allocation, &m_buffer, &m_allocation, &info) != VK_SUCCESS) {
+			return false;
+		}
+		m_pixels = static_cast<const uint8_t*>(info.pMappedData);
+		if (m_pixels == nullptr) {
+			ResetBuffer();
+			return false;
+		}
+		m_capacity = bytes;
+		return true;
+	}
+
+	void ResetBuffer() {
+		if (m_buffer != VK_NULL_HANDLE) vmaDestroyBuffer(m_graphics.allocator, m_buffer, m_allocation);
+		m_buffer = VK_NULL_HANDLE;
+		m_allocation = nullptr;
+		m_pixels = nullptr;
+		m_capacity = 0;
+	}
+
+	bool WriteFrame(uint64_t frame, int64_t time_ns) const {
+		const auto name = fmt::format("frame-{:08}.ppm", frame);
+		const auto output = m_directory / name;
+		const auto temporary = m_directory / (name + ".part");
+		std::error_code error;
+		if (std::filesystem::exists(output, error) || error || std::filesystem::exists(temporary, error) || error) return false;
+		std::ofstream image(temporary, std::ios::binary);
+		if (!image) return false;
+		image << "P6\n" << m_extent.width << ' ' << m_extent.height << "\n255\n";
+		const auto width = static_cast<size_t>(m_extent.width);
+		std::vector<char> row(width * 3);
+		for (uint32_t y = 0; y < m_extent.height && image; ++y) {
+			const auto* pixels = m_pixels + y * width * 4;
+			for (size_t x = 0; x < width; ++x) {
+				row[x * 3] = static_cast<char>(pixels[x * 4 + (m_bgra ? 2 : 0)]);
+				row[x * 3 + 1] = static_cast<char>(pixels[x * 4 + 1]);
+				row[x * 3 + 2] = static_cast<char>(pixels[x * 4 + (m_bgra ? 0 : 2)]);
+			}
+			image.write(row.data(), static_cast<std::streamsize>(row.size()));
+		}
+		image.close();
+		if (image) std::filesystem::rename(temporary, output, error);
+		if (!image || error) {
+			std::filesystem::remove(temporary, error);
+			return false;
+		}
+		std::ofstream metadata(m_directory / "present-capture.jsonl", std::ios::app);
+		metadata << fmt::format("{{\"frame\":{},\"t_ns\":{},\"width\":{},\"height\":{},\"image\":\"{}\"}}\n",
+		                        frame, time_ns, m_extent.width, m_extent.height, name);
+		metadata.close();
+		return static_cast<bool>(metadata);
+	}
+
+	GraphicContext& m_graphics;
+	std::filesystem::path m_directory;
+	VkBuffer m_buffer = VK_NULL_HANDLE;
+	VmaAllocation m_allocation = nullptr;
+	const uint8_t* m_pixels = nullptr;
+	uint64_t m_capacity = 0;
+	uint64_t m_bytes = 0;
+	uint64_t m_next_frame = 0;
+	uint32_t m_remaining = 0;
+	uint32_t m_stride = 1;
+	vk::Extent2D m_extent {};
+	bool m_bgra = false;
+};
+
+}
+
 class Swapchain final {
 public:
 	enum class Status : uint8_t { Success, Busy, Recreate, SurfaceLost };
 
-	explicit Swapchain(WindowContext& window): m_window(window) {}
+	explicit Swapchain(WindowContext& window): m_window(window), m_capture(window.graphic_ctx) {}
 	~Swapchain();
 	KYTY_CLASS_NO_COPY(Swapchain);
 
@@ -253,6 +464,13 @@ public:
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
 	uint64_t Submit(CommandScheduler& scheduler);
 	[[nodiscard]] Status Present(bool repeat = false);
+	bool RecordCapture(CommandBuffer& command, uint64_t frame) {
+		return m_capture.Record(command.Handle(), m_images[m_image_index], m_format, m_extent,
+		                        m_capture_transfer_supported, frame);
+	}
+	void FinishCapture(CommandScheduler& scheduler, uint64_t tick, uint64_t frame, bool presented) {
+		m_capture.Finish(scheduler, tick, frame, presented);
+	}
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
@@ -281,6 +499,8 @@ private:
 	               const vk::Rect2D& rect);
 
 	WindowContext&   m_window;
+	PresentCapture   m_capture;
+	bool             m_capture_transfer_supported = false;
 	vk::SwapchainKHR m_handle = nullptr;
 	vk::Format       m_format = vk::Format::eUndefined;
 	std::atomic_bool m_hdr_supported {false};
@@ -382,7 +602,7 @@ struct Presenter::Impl {
 		                        view.base_level, view.base_layer);
 		return image;
 	}
-	bool Present(bool (*flip_ready)(void*) = nullptr, void* context = nullptr);
+	bool Present(bool (*flip_ready)(void*) = nullptr, void* context = nullptr, uint64_t frame_number = 0);
 
 	RenderContext&        renderer;
 	WindowContext&        window;
@@ -485,6 +705,11 @@ void Swapchain::Create() {
 	create_info.imageArrayLayers = 1;
 	create_info.imageUsage =
 	    vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferDst;
+	m_capture_transfer_supported =
+	    m_capture.Enabled() &&
+	    static_cast<bool>(surface.capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eTransferSrc) &&
+	    static_cast<bool>(swapchain_features & vk::FormatFeatureFlagBits::eTransferSrc);
+	if (m_capture_transfer_supported) create_info.imageUsage |= vk::ImageUsageFlagBits::eTransferSrc;
 	create_info.imageSharingMode = vk::SharingMode::eExclusive;
 	create_info.preTransform     = transform;
 	create_info.compositeAlpha   = composite;
@@ -1763,7 +1988,7 @@ void Presenter::Present(Frame& frame) {
 	Present(std::span(&layer, 1));
 }
 
-bool Presenter::Present(std::span<const Layer> layers) {
+bool Presenter::Present(std::span<const Layer> layers, uint64_t frame_number) {
 	std::lock_guard lock(m_impl->present_mutex);
 	for (const auto& layer: layers) {
 		EXIT_IF(layer.bus < 0 || layer.bus >= static_cast<int>(m_impl->layers.size()));
@@ -1773,7 +1998,7 @@ bool Presenter::Present(std::span<const Layer> layers) {
 		}
 		previous = layer;
 	}
-	return m_impl->Present();
+	return m_impl->Present(nullptr, nullptr, frame_number);
 }
 
 void Presenter::ClearLayer(int bus) {
@@ -1788,7 +2013,7 @@ void Presenter::ClearLayer(int bus) {
 	}
 }
 
-bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context) {
+bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context, uint64_t frame_number) {
 	const bool repeat = flip_ready != nullptr;
 	KYTY_PROFILER_FUNCTION();
 	using Common::DebugCounters::Counter;
@@ -1831,6 +2056,7 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context) {
 		}();
 		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
 		                                draw_system_overlay);
+		const bool capturing = frame_number != 0 && swapchain.RecordCapture(command, frame_number);
 		const auto tick = swapchain.Submit(present_scheduler);
 		for (const auto& layer: layers) {
 			if (layer.frame != nullptr) {
@@ -1838,6 +2064,7 @@ bool Presenter::Impl::Present(bool (*flip_ready)(void*), void* context) {
 			}
 		}
 		status = swapchain.Present(repeat);
+		if (capturing) swapchain.FinishCapture(present_scheduler, tick, frame_number, status == Swapchain::Status::Success);
 		if (status != Swapchain::Status::Success) {
 			recovery = status;
 			if (repeat) return false;

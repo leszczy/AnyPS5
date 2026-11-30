@@ -852,12 +852,12 @@ std::shared_ptr<PreparedFrames> PrepareGuestFrames(Libs::Graphics::RenderContext
     return prepared;
 }
 
-void PresentLayers(Libs::Graphics::Presenter& presenter, Libs::Graphics::Presenter::Frame& main, Libs::Graphics::Presenter::Frame* overlay, bool guestImage) {
+void PresentLayers(Libs::Graphics::Presenter& presenter, Libs::Graphics::Presenter::Frame& main, Libs::Graphics::Presenter::Frame* overlay, bool guestImage, std::uint64_t frameNumber) {
     const std::array<Libs::Graphics::Presenter::Layer, 2> layers{{{&main, 0, false}, {overlay, OverlayBus, true}}};
     const bool previous = gameImageShown;
     gameImageShown = previous || guestImage;
     noticeInFrame = false;
-    if (!presenter.Present(std::span(layers))) {
+    if (!presenter.Present(std::span(layers), frameNumber)) {
         gameImageShown = previous;
         return;
     }
@@ -879,13 +879,13 @@ extern "C" void AgcDriverPresentBuffer_nid_postfix(const AgcDriver::Presentation
     const auto flip = KytyShim::Present::TakeReadyFlip(context, presenter);
     if (flip.has_value() && flip->frame != nullptr && flip->source == buffer) {
         const auto overlay = overlayImage.has_value() ? KytyShim::Present::PrepareGuestFrames(renderer, presenter, std::nullopt, overlayImage, window.pumpEvents) : nullptr;
-        KytyShim::Present::PresentLayers(presenter, *flip->frame, overlay != nullptr ? overlay->overlay : nullptr, true);
+        KytyShim::Present::PresentLayers(presenter, *flip->frame, overlay != nullptr ? overlay->overlay : nullptr, true, window.frameNumber);
         gpuReady(context);
         return;
     }
     if (flip.has_value() && flip->frame != nullptr) presenter.Discard(*flip->frame);
     const auto prepared = KytyShim::Present::PrepareGuestFrames(renderer, presenter, KytyShim::Present::DescribeGuestImage(&buffer), overlayImage, window.pumpEvents);
-    KytyShim::Present::PresentLayers(presenter, *prepared->main, prepared->overlay, true);
+    KytyShim::Present::PresentLayers(presenter, *prepared->main, prepared->overlay, true, window.frameNumber);
 #if !defined(ANYPS5_KYTY_DLL)
     if (auto* recorder = AgcDriver::FrameRecorder::Active()) recorder->PresentBuffer(buffer);
 #endif
@@ -902,7 +902,7 @@ extern "C" void AgcDriverPresentClear_nid_postfix(const AgcDriver::PresentationW
     if (const auto flip = KytyShim::Present::TakeReadyFlip(context, presenter); flip.has_value() && flip->frame != nullptr) presenter.Discard(*flip->frame);
     auto& blank = presenter.PrepareBlankFrame(window.width, window.height, opaque);
     const auto overlay = overlayImage.has_value() ? KytyShim::Present::PrepareGuestFrames(*host.render_context, presenter, std::nullopt, overlayImage, window.pumpEvents) : nullptr;
-    KytyShim::Present::PresentLayers(presenter, blank, overlay != nullptr ? overlay->overlay : nullptr, false);
+    KytyShim::Present::PresentLayers(presenter, blank, overlay != nullptr ? overlay->overlay : nullptr, false, window.frameNumber);
     gpuReady(context);
 }
 

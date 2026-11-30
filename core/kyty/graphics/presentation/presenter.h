@@ -36,7 +36,7 @@ public:
 	[[nodiscard]] bool           NeedsSystemOverlayRefresh() const noexcept;
 	[[nodiscard]] RenderContext& Renderer() const noexcept;
 	void                         Present(Frame& frame);
-	bool                         Present(std::span<const Layer> layers);
+	bool                         Present(std::span<const Layer> layers, uint64_t frame_number = 0);
 	void                         ClearLayer(int bus);
 	void                         Discard(Frame& frame);
 #if defined(ANYPS5_KYTY)

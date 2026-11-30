@@ -763,9 +763,15 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
             }
         }
         timing.Mark("frame_limit");
-        OnMainThread([&] { window.Ensure(req.width, req.height); });
+        std::uint64_t frameNumber = 0;
+        OnMainThread([&] {
+            window.Ensure(req.width, req.height);
+            frameNumber = window.FrameNumber() + 1;
+        });
         const auto extensions = windowExtensions(window.Handle());
-        const AgcDriver::PresentationWindow target{window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height, req.timing, nullptr, [] { OnMainThread([] { SDL_PumpEvents(); }); }};
+        const AgcDriver::PresentationWindow target{
+            window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height,
+            req.timing, nullptr, [] { OnMainThread([] { SDL_PumpEvents(); }); }, nullptr, frameNumber};
         timing.Mark("window_prepare");
         const auto gpuReady = [](void* context) {
             auto& request = *static_cast<FlipRequest*>(context);
