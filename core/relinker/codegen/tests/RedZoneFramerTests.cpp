@@ -1,6 +1,6 @@
-#include <codegen/x86/RedZoneFramer.hpp>
-#include <algorithm>
+#include <codegen/CodegenException.hpp>
 #include <codegen/IAmd64OnlyConverter.hpp>
+#include <codegen/x86/RedZoneFramer.hpp>
 #include <codegen/x86/StubBodyBuilder.hpp>
 #include <algorithm>
 #include <cstdint>
@@ -1095,6 +1095,19 @@ void widensTheLastOperandInAStubWithoutMovingItsLiterals() {
     std::copy(widenedLoad.begin(), widenedLoad.end(), expected.begin() + instructionStart);
     std::copy_n(lowered.Body.begin() + lowered.ReturnBranchOffset, 5, expected.begin() + lowered.ReturnBranchOffset + growth);
     require(sitesAfter[0].Body == expected && sitesAfter[0].ReturnBranchOffset == lowered.ReturnBranchOffset + growth, "the widened load moved code or data outside the available padding");
+
+    const auto rejectsWithoutEditing = [&](const std::vector<Codegen::RedZoneSiteEdit>& invalid) {
+        auto original = converted.result.Trampolines;
+        try {
+            Codegen::ApplyRedZoneSiteEdits(original, invalid);
+        } catch (const Codegen::CodegenException&) {
+            require(original[0].Body == lowered.Body && original[0].ReturnBranchOffset == lowered.ReturnBranchOffset, "a rejected edit batch changed the stub");
+            return;
+        }
+        throw std::runtime_error("an invalid stub edit batch was accepted");
+    };
+    rejectsWithoutEditing({edit, {1, 0, {0x90}}});
+    rejectsWithoutEditing({edit, {0, instructionStart + 1, {0x90}}});
 
     converted.result.Trampolines[0].Body[padding] = 0x90;
     Codegen::RedZoneFrameReport blocked;

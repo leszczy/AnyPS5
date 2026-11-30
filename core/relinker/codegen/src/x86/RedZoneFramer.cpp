@@ -1720,22 +1720,44 @@ std::vector<RedZoneFunction> SplitUncoveredCode(const std::vector<std::uint8_t>&
 }
 
 void ApplyRedZoneSiteEdits(std::vector<TrampolineSite>& sites, const std::vector<RedZoneSiteEdit>& edits) {
-    for (const auto& edit : edits) {
-        if (edit.ReplacedLength != 0) {
-            if (edit.Site >= sites.size() || !fitsBeforeStubLiterals(sites[edit.Site], edit))
+    std::vector<const RedZoneSiteEdit*> ordered;
+    ordered.reserve(edits.size());
+    for (const auto& edit : edits) ordered.push_back(&edit);
+    std::ranges::sort(ordered, [](const auto* lhs, const auto* rhs) {
+        return std::pair{lhs->Site, lhs->BodyOffset} < std::pair{rhs->Site, rhs->BodyOffset};
+    });
+
+    std::size_t previousSite = sites.size();
+    std::size_t previousEnd = 0;
+    for (const auto* edit : ordered) {
+        if (edit->Site >= sites.size())
+            throw CodegenException("Red-zone edit names a nonexistent stub");
+        const auto& site = sites[edit->Site];
+        auto length = edit->Bytes.size();
+        if (edit->ReplacedLength != 0) {
+            if (!fitsBeforeStubLiterals(site, *edit))
                 throw CodegenException("Widened red-zone edit does not fit before stub literals");
-            auto& site = sites[edit.Site];
-            const auto body = site.Body.begin();
+            length = edit->ReplacedLength;
+        } else if (length == 0 || edit->BodyOffset > site.Body.size() ||
+                   length > site.Body.size() - edit->BodyOffset || edit->BodyOffset + length > site.ReturnBranchOffset) {
+            throw CodegenException("Red-zone edit of a stub lies outside its body");
+        }
+        if (edit->Site == previousSite && edit->BodyOffset < previousEnd)
+            throw CodegenException("Red-zone edits overlap in a stub");
+        previousSite = edit->Site;
+        previousEnd = edit->BodyOffset + length;
+    }
+
+    for (const auto& edit : edits) {
+        auto& site = sites[edit.Site];
+        const auto body = site.Body.begin();
+        if (edit.ReplacedLength != 0) {
             const auto branch = body + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset);
             const auto growth = edit.Bytes.size() - edit.ReplacedLength;
             std::move_backward(branch, branch + kJumpBytes, branch + kJumpBytes + growth);
-            std::copy(edit.Bytes.begin(), edit.Bytes.end(), body + static_cast<std::ptrdiff_t>(edit.BodyOffset));
             site.ReturnBranchOffset += growth;
-            continue;
         }
-        if (edit.Site >= sites.size() || edit.Bytes.empty() || edit.BodyOffset > sites[edit.Site].Body.size() || edit.Bytes.size() > sites[edit.Site].Body.size() - edit.BodyOffset || edit.BodyOffset + edit.Bytes.size() > sites[edit.Site].ReturnBranchOffset)
-            throw CodegenException("Red-zone edit of a stub lies outside its body");
-        std::copy(edit.Bytes.begin(), edit.Bytes.end(), sites[edit.Site].Body.begin() + static_cast<std::ptrdiff_t>(edit.BodyOffset));
+        std::copy(edit.Bytes.begin(), edit.Bytes.end(), body + static_cast<std::ptrdiff_t>(edit.BodyOffset));
     }
 }
 
