@@ -94,9 +94,9 @@
     ]
   },
   "portable_text_sha256": {
-    ".kpm": "eb9df94215427740b3e2db624c0755dc6bfb902d3bb671a1bfbde4c81a60c2b7",
+    ".kpm": "bf349d3b447621676c4737d4bbd97fbd02b770521866874c0608e97c1dd35863",
     ".compute.kpm": "9df5021f014a6e8f01a3bdc9fd9d0f486d46d741eb2ff969e0a24483db557c69",
     ".graphics.kpm": "1c7de2f4b6cc448a8bc182bab1d964e60612b3a116c240e4bbb23a8ade789c11",
-    ".use": "fc13a20e58008b752d4eacdce82147d10f71d384a5389fb8c387c9a90323cbf9"
+    ".use": "85d12396b8174c995e3141dbe40d776cabb5221859ebe7b5e8107db2796662c0"
   }
 }
