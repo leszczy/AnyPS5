@@ -16,6 +16,9 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#if defined(ANYPS5_KYTY)
+#include "graphics/host_gpu/renderer/cache/linkedComputeCache.h"
+#endif
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
@@ -3925,6 +3928,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
 	std::optional<ShaderModule>                       module;
 	std::unique_ptr<ShaderRecompiler::ShaderSource>   call_source;
+	bool linked_cache_hit = false;
 	const auto what = fmt::format("module {:016x}", record.code_hash);
 	const bool ran = RunDroppable(state.dropped, record.from_assets, record.code_hash, 0, what, [&] {
 		auto source = ShaderRecompiler::PrepareShaderSource(code, options);
@@ -3940,6 +3944,26 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			refusal = "function_code_does_not_fit";
 			return;
 		}
+		const bool runtime_stride = RuntimeStride(record.stage, key.hash);
+#if defined(ANYPS5_KYTY)
+		const auto linked_cache = source.linked ? MakeLinkedComputeCacheKey(m_graphics, record, key, options, code, runtime_stride)
+		                                        : LinkedComputeCacheKey {};
+		if (auto stored = ReadLinkedComputeCache(linked_cache, record, key, options)) {
+			const std::array<const ShaderModule*, 1> stages {&stored->module};
+			if (SampledDescriptorBudgetFits(stages)) {
+				stored->module.module = CompileStageSPV(stored->spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
+				if (stored->module.module != nullptr) {
+					specialization = stored->module.specialization;
+					plan = std::move(stored->plan);
+					module = std::move(stored->module);
+					call_source = std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source));
+					linked_cache_hit = true;
+					ManifestLog("[kyty-linked-startup] hit shader={:016x} module={:016x}", key.hash, module->id);
+					return;
+				}
+			}
+		}
+#endif
 		auto translated = ShaderRecompiler::TranslateProgram(source.linked ? source.linked->decoded : source.decoded,
 		                                                     options);
 		plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
@@ -3960,7 +3984,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			refusal = "specialization_does_not_fit";
 			return;
 		}
-		if (RuntimeStride(record.stage, key.hash)) {
+		if (runtime_stride) {
 			ShaderRecompiler::IR::ReadStridesAtRunTime(*plan, specialization);
 			LockPrograms();
 			compiled = FindCompiledModule(key, specialization, record.push_data_cursor, record.generic_graphics,
@@ -3973,8 +3997,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 #if defined(ANYPS5_KYTY)
 		const auto recorded = specialization;
 		if (!record.generic_graphics && record.stage == ShaderType::Compute) {
-			ShaderRecompiler::IR::ShareNullBufferVariants(
-			    *plan, specialization, RuntimeStride(record.stage, key.hash));
+			ShaderRecompiler::IR::ShareNullBufferVariants(*plan, specialization, runtime_stride);
 		}
 		if (specialization != recorded) {
 			LockPrograms();
@@ -3990,6 +4013,13 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		module          = BuildModule(key, options, std::move(translated), specialization, record.function_code,
 		                              record.push_data_cursor, spirv, plain_spirv, &build_refusal);
 		if (!module) refusal = build_refusal.empty() ? "build_refused" : fmt::format("build_{}", build_refusal);
+#if defined(ANYPS5_KYTY)
+		if (module && !linked_cache.path.empty()) {
+			const bool saved = WriteLinkedComputeCache(linked_cache, *plan, *module, spirv);
+			ManifestLog("[kyty-linked-startup] {} shader={:016x} module={:016x}",
+			            saved ? "saved" : "save_refused", key.hash, module->id);
+		}
+#endif
 		if (module && source.linked) call_source = std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source));
 	});
 	admitted.Reset();
@@ -4028,7 +4058,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		}
 		UnlockPrograms();
 	}
-	finish(compiled, added);
+	finish(compiled, added && !linked_cache_hit);
 #if defined(ANYPS5_KYTY)
 	if (added && compiled != nullptr) QueueStageLibrary(*compiled, false);
 #endif
