@@ -262,7 +262,7 @@ public:
 	bool Record(CommandRecorder command, vk::Image image, vk::Format format, vk::Extent2D extent,
 	            bool transfer_supported, uint64_t frame) {
 		if (!Enabled() || frame == 0) return false;
-		if (m_remaining == 0) ReadRequest(frame);
+		ReadRequest(frame);
 		if (m_remaining == 0 || frame < m_next_frame) return false;
 		const bool bgra = format == vk::Format::eB8G8R8A8Unorm || format == vk::Format::eB8G8R8A8Srgb;
 		const bool rgba = format == vk::Format::eR8G8B8A8Unorm || format == vk::Format::eR8G8B8A8Srgb;
@@ -354,7 +354,8 @@ private:
 		std::error_code error;
 		if (!std::filesystem::remove(path, error)) return;
 		if (!valid) {
-			Cancel("capture.request must contain a frame count from 1 to 32 and an optional positive stride");
+			Log::WriteToConsoleAndLog(
+			    "[kyty-present-capture] capture.request must contain a frame count from 1 to 32 and an optional positive stride\n");
 			return;
 		}
 		m_remaining = static_cast<uint32_t>(count);
