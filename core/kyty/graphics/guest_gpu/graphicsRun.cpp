@@ -150,6 +150,7 @@ struct GuestGpu::SubmitAhead {
 	std::condition_variable_any   ready;
 	std::deque<Request>           requests;
 	bool                          stopped = false;
+	bool                          finished = false;
 	std::jthread                  thread;
 
 	std::atomic<uint64_t>                            submissions {0}, draws {0}, dispatches {0};
@@ -190,7 +191,14 @@ GuestGpu::GuestGpu(RenderContext& renderer)
 	}
 	Scout::Start(renderer);
 	m_submit_ahead         = std::make_unique<SubmitAhead>();
-	m_submit_ahead->thread = std::jthread([this](std::stop_token stop) { SubmitAheadThread(std::move(stop)); });
+	m_submit_ahead->thread = std::jthread([this](std::stop_token stop) {
+		SubmitAheadThread(std::move(stop));
+		{
+			std::lock_guard lock(m_submit_ahead->mutex);
+			m_submit_ahead->finished = true;
+		}
+		m_submit_ahead->ready.notify_all();
+	});
 	m_thread = std::jthread(ThreadRun, this);
 }
 
@@ -198,7 +206,7 @@ GuestGpu::~GuestGpu() {
 	Shutdown();
 }
 
-void GuestGpu::DrainSubmissionsForShutdown() {
+bool GuestGpu::DrainSubmissionsForShutdown(std::chrono::steady_clock::time_point deadline) {
 	{
 		Common::LockGuard lock(m_queue_mutex);
 		m_accepting_submissions = false;
@@ -208,8 +216,11 @@ void GuestGpu::DrainSubmissionsForShutdown() {
 		m_work_epoch.fetch_add(1, std::memory_order_release);
 		m_work_available.SignalAll();
 	}
-	StopSubmitAhead();
-	WaitForIdle();
+	RequestSubmitAheadStop();
+	if (!WaitForIdleUntil(deadline)) return false;
+	if (m_submit_ahead == nullptr) return true;
+	std::unique_lock lock(m_submit_ahead->mutex);
+	return m_submit_ahead->ready.wait_until(lock, deadline, [this] { return m_submit_ahead->finished; });
 }
 
 void GuestGpu::Shutdown() {
@@ -976,7 +987,7 @@ void GuestGpu::SubmitAheadThread(std::stop_token stop) {
 	}
 }
 
-void GuestGpu::StopSubmitAhead() {
+void GuestGpu::RequestSubmitAheadStop() {
 	if (m_submit_ahead == nullptr) {
 		return;
 	}
@@ -987,7 +998,11 @@ void GuestGpu::StopSubmitAhead() {
 	}
 	m_submit_ahead->thread.request_stop();
 	m_submit_ahead->ready.notify_all();
-	if (m_submit_ahead->thread.joinable()) {
+}
+
+void GuestGpu::StopSubmitAhead() {
+	RequestSubmitAheadStop();
+	if (m_submit_ahead != nullptr && m_submit_ahead->thread.joinable()) {
 		m_submit_ahead->thread.join();
 	}
 }
@@ -1978,18 +1993,40 @@ void GuestGpu::NotifyLabelProgress() {
 }
 
 void GuestGpu::WaitForIdle() {
+	(void)WaitForIdleUntil(std::chrono::steady_clock::time_point::max());
+}
+
+bool GuestGpu::WaitForIdleUntil(std::chrono::steady_clock::time_point deadline) {
+	using Clock = std::chrono::steady_clock;
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
+	const bool unlimited = deadline == Clock::time_point::max();
 	uint64_t target = 0;
 	{
 		Common::LockGuard lock(m_queue_mutex);
 		while (m_processing || !m_commands.empty() || m_submission_count != 0) {
-			m_idle.Wait(&m_queue_mutex);
+			if (unlimited) {
+				m_idle.Wait(&m_queue_mutex);
+			} else {
+				const auto now = Clock::now();
+				if (now >= deadline) return false;
+				const auto remaining = std::chrono::ceil<std::chrono::microseconds>(deadline - now).count();
+				m_idle.WaitFor(&m_queue_mutex, static_cast<uint32_t>(std::min<int64_t>(remaining, 100000)));
+			}
 		}
 		target = m_emitted;
 	}
-	if (m_pipelined) {
+	if (!m_pipelined) return true;
+	if (unlimited) {
 		WaitForExecution(target);
+		return true;
 	}
+	// ProgressCounter uses an atomic wait, which has no timed form.
+	while (m_executed.Load() < target) {
+		const auto now = Clock::now();
+		if (now >= deadline) return false;
+		std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(1)));
+	}
+	return true;
 }
 
 void GuestGpu::ThreadRun(void* data) {

@@ -25,6 +25,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <shared_mutex>
@@ -153,7 +154,7 @@ private:
 		int                                 event_id = 0;
 	};
 
-	bool CloseGuestMemory();
+	bool CloseGuestMemory(std::chrono::steady_clock::time_point deadline);
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&           m_graphics;

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -31,7 +32,7 @@ public:
 	~GuestGpu();
 	KYTY_CLASS_NO_COPY(GuestGpu);
 
-	void               DrainSubmissionsForShutdown();
+	[[nodiscard]] bool DrainSubmissionsForShutdown(std::chrono::steady_clock::time_point deadline);
 	void               Shutdown();
 	[[nodiscard]] bool IsStopping();
 	void               SendCommand(Common::UniqueFunction<void>&& command);
@@ -51,6 +52,7 @@ public:
 	void NoteFrameSubmitted();
 #endif
 	void              WaitForIdle();
+	[[nodiscard]] bool WaitForIdleUntil(std::chrono::steady_clock::time_point deadline);
 	[[nodiscard]] int GetFrameNum() const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
@@ -237,6 +239,7 @@ private:
 	struct SubmitAhead;
 	void                            ScanAhead(uint32_t queue_id, std::span<const uint32_t> commands);
 	void                            SubmitAheadThread(std::stop_token stop);
+	void                            RequestSubmitAheadStop();
 	void                            StopSubmitAhead();
 	std::unique_ptr<SubmitAhead>    m_submit_ahead;
 

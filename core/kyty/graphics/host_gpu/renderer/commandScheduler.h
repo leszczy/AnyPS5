@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <span>
 #include <cstdio>
@@ -52,6 +53,7 @@ public:
 	void                      Wait(uint64_t tick);
 	void                      PopPendingOperations();
 	void                      DrainPriorityOperations();
+	[[nodiscard]] bool        DrainPriorityOperationsUntil(std::chrono::steady_clock::time_point deadline);
 	[[nodiscard]] uint64_t PendingGuestTick(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasPendingGuestOperations(uint64_t address, uint64_t size);
 	void               WaitPriorityOperations(uint64_t tick);

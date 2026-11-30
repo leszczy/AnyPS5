@@ -709,6 +709,15 @@ void CommandScheduler::DrainPriorityOperations() {
 	    lock.Native(), [this]() KYTY_REQUIRES(m_operation_mutex) { return m_priority_operations.empty() && m_priority_active_tick == 0; });
 }
 
+bool CommandScheduler::DrainPriorityOperationsUntil(std::chrono::steady_clock::time_point deadline) {
+	EXIT_IF(g_deferred_callback_scheduler == this);
+	KYTY_FRAME_STAGE(WaitOps);
+	Common::UniqueLock lock(m_operation_mutex);
+	return m_operation_available.wait_until(
+	    lock.Native(), deadline, [this]() KYTY_REQUIRES(m_operation_mutex) {
+		    return m_priority_operations.empty() && m_priority_active_tick == 0;
+	    });
+}
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);

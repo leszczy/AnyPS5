@@ -96,24 +96,36 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 }
 
 bool RenderContext::ShutdownGpu(bool closing_process) {
-	if (closing_process && !CloseGuestMemory()) return false;
-	if (m_gpu == nullptr) return true;
-	m_pipeline_cache.CancelCompileWaits();
-	m_gpu->DrainSubmissionsForShutdown();
-	m_pipeline_cache.StopCompileWorkers();
 	if (closing_process) {
-		m_gpu->SendCommandSync([this] {
-			if (m_command_scheduler.Active()) m_command_scheduler.Finish();
-		});
-		m_command_scheduler.DrainPriorityOperations();
-		std::unique_lock faults(m_fault_mutex, std::defer_lock);
-		if (!faults.try_lock_for(std::chrono::seconds(2))) {
-			std::fprintf(stderr, "[kyty] GPU shutdown: a page fault was still inside the renderer after 2 s; leaving the GPU running until process exit\n");
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+		const auto defer = [](const char* reason) {
+			std::fprintf(stderr, "[kyty] GPU shutdown: %s did not drain within the 2 s shutdown budget; leaving the GPU running until process exit\n",
+			             reason);
 			std::fflush(stderr);
 			return false;
+		};
+		if (!CloseGuestMemory(deadline)) return defer("guest memory calls");
+		if (m_gpu == nullptr) return true;
+		m_pipeline_cache.CancelCompileWaits();
+		if (!m_gpu->DrainSubmissionsForShutdown(deadline)) return defer("queued GPU submissions");
+		const auto drain_completions = [this, deadline] {
+			m_gpu->SendCommand([this] {
+				if (m_command_scheduler.Active()) m_command_scheduler.Finish();
+			});
+			return m_gpu->WaitForIdleUntil(deadline) &&
+			       m_command_scheduler.DrainPriorityOperationsUntil(deadline);
+		};
+		if (!drain_completions()) return defer("GPU completions");
+		{
+			std::unique_lock faults(m_fault_mutex, std::defer_lock);
+			if (!faults.try_lock_until(deadline)) return defer("guest page faults");
+			m_faults_closed.store(true, std::memory_order_release);
 		}
-		m_faults_closed.store(true, std::memory_order_release);
+		// A fault that entered before the barrier can have posted a readback without waiting for it.
+		if (!drain_completions()) return defer("GPU completions from the final page faults");
+		m_pipeline_cache.StopCompileWorkers();
 	}
+	if (m_gpu == nullptr) return true;
 	m_gpu->Shutdown();
 	if (m_frame_gpu_timer != nullptr) m_frame_gpu_timer->Stop();
 	if (m_command_scheduler.Active()) {
@@ -131,15 +143,10 @@ bool RenderContext::ShutdownGpu(bool closing_process) {
 	return true;
 }
 
-bool RenderContext::CloseGuestMemory() {
+bool RenderContext::CloseGuestMemory(std::chrono::steady_clock::time_point deadline) {
 	m_memory_closed.store(true, std::memory_order_release);
 	std::unique_lock teardown(m_teardown_mutex, std::defer_lock);
-	if (!teardown.try_lock_for(std::chrono::seconds(2))) {
-		std::fprintf(stderr, "[kyty] GPU shutdown: a guest memory call was still inside the renderer 2 s into the shutdown\n");
-		std::fflush(stderr);
-		return false;
-	}
-	return true;
+	return teardown.try_lock_until(deadline);
 }
 
 void RenderContext::ReleaseDeviceMemory() {
@@ -351,6 +358,9 @@ bool RenderContext::WriteAroundGpuWrites(void* destination, const void* data, ui
 }
 
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
+	if (m_memory_closed.load(std::memory_order_acquire)) return false;
+	std::shared_lock teardown(m_teardown_mutex);
+	if (m_memory_closed.load(std::memory_order_acquire)) return false;
 	(void)WaitWriteBacks(vaddr, size);
 	if (!IsMapped(vaddr, size)) {
 		return false;
@@ -362,6 +372,9 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 }
 
 bool RenderContext::InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size) {
+	if (m_memory_closed.load(std::memory_order_acquire)) return false;
+	std::shared_lock teardown(m_teardown_mutex);
+	if (m_memory_closed.load(std::memory_order_acquire)) return false;
 	(void)WaitWriteBacks(vaddr, size);
 	if (!IsMapped(vaddr, size)) {
 		return false;
@@ -378,6 +391,9 @@ void RenderContext::MappedRanges(uint64_t vaddr, uint64_t size, RangeSet& out) c
 }
 
 void RenderContext::FreedByGame(uint64_t vaddr, uint64_t size) {
+	if (m_memory_closed.load(std::memory_order_acquire)) return;
+	std::shared_lock teardown(m_teardown_mutex);
+	if (m_memory_closed.load(std::memory_order_acquire)) return;
 	if (m_gpu == nullptr || m_gpu->IsStopping() || !GuestRange {vaddr, size}.Valid()) return;
 	m_gpu->SendCommand([this, vaddr, size] {
 		if (IsMapped(vaddr, size)) (void)m_buffer_cache.DropFreedRange(vaddr, size);

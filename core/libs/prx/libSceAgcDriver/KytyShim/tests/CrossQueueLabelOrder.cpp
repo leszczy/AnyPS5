@@ -495,6 +495,38 @@ const char* ProbeProcessRendererShutdown(GraphicContext& graphics) {
 	return nullptr;
 }
 
+const char* ProbeProcessRendererShutdownBlockedLabel(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	constexpr uint32_t Signal = 1;
+	void* label = nullptr;
+	Require(sceKernelMapFlexibleMemory(&label, Page, 0x03, 0) == 0 && label != nullptr,
+	        "could not map shutdown label backing");
+	const auto address = reinterpret_cast<uint64_t>(label);
+	const auto low = [](uint64_t value) { return static_cast<uint32_t>(value); };
+	const auto high = [](uint64_t value) { return static_cast<uint32_t>(value >> 32u); };
+	const std::array<uint32_t, 12> blocked {
+	    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x13, low(address), high(address), Signal, UINT32_MAX, 0,
+	    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(address + 4), high(address + 4), Signal,
+	};
+	auto* words = static_cast<volatile uint32_t*>(label);
+	bool timed_out = false;
+	bool completed = false;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		gpu.Submit(blocked);
+		timed_out = !renderer.ShutdownGpu(true);
+		words[0] = Signal;
+		if (timed_out && &renderer.GetGpu() == &gpu && !gpu.IsStopping()) {
+			completed = renderer.ShutdownGpu(true) && words[1] == Signal;
+		}
+	}
+	Require(sceKernelMunmap(address, Page) == 0, "could not unmap shutdown label backing");
+	if (!timed_out) return "terminal shutdown passed an unsatisfied guest label";
+	return completed ? nullptr : "terminal shutdown discarded accepted work while waiting for a guest label";
+}
+
 int RunProbe(const char* name, const char* (*probe)(GraphicContext&)) {
 	try {
 		Common::InitializeThreads();
@@ -530,7 +562,8 @@ extern "C" int RunKytyCrossQueueLabelOrderTest(bool buffer_write_coverage) {
 extern "C" int RunKytyRendererShutdownTest() {
 	return RunProbe("kyty_shim_renderer_shutdown", [](GraphicContext& graphics) -> const char* {
 		if (const auto* failure = ProbeRendererShutdown(graphics)) return failure;
-		return ProbeProcessRendererShutdown(graphics);
+		if (const auto* failure = ProbeProcessRendererShutdown(graphics)) return failure;
+		return ProbeProcessRendererShutdownBlockedLabel(graphics);
 	});
 }
 
