@@ -154,6 +154,42 @@ void MemoryAdmission() {
 	      "a closed admission takes no new work");
 }
 
+void AwaitedDriverAdmission() {
+	constexpr size_t Words = 75'000;
+	const auto now = ManifestAdmission::Clock::time_point {};
+	const auto caller = std::this_thread::get_id();
+	const std::thread::id other;
+	ManifestAdmission admission(2, nullptr);
+	ManifestAdmissionSample sample {.total = 32 * ManifestAdmission::GiB, .process = ManifestAdmission::GiB, .cpus = 8};
+	sample.available = admission.Estimate(Words, true) + ManifestAdmission::AwaitedMargin;
+	admission.Sample(now, sample);
+	Check(!admission.AdmitAwaitedForeground(now, Words, caller, now), "startup retains its normal memory margin");
+	admission.SetPlaying(true);
+	Check(!admission.Admit(now, Words, true, caller, now), "the wake-up margin does not admit background compilation");
+	Check(!admission.AdmitForeground(now, Words, true, caller, now), "the wake-up margin does not admit speculative title work");
+	Check(!admission.AdmitPromoted(now, Words, true, caller, now), "the wake-up margin does not admit promoted startup work");
+	admission.NotePromotedWaiting(true);
+	Check(!admission.AdmitAwaitedForeground(now, Words, caller, now) &&
+	          admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "an awaited draw respects a promoted job's priority");
+	admission.NotePromotedWaiting(false);
+
+	--sample.available;
+	admission.Sample(now, sample);
+	Check(!admission.AdmitAwaitedForeground(now, Words, caller, now), "an awaited draw retains 512 MiB after its estimate");
+	++sample.available;
+	admission.Sample(now, sample);
+	const auto ticket = admission.AdmitAwaitedForeground(now, Words, caller, now);
+	Check(ticket.has_value(), "a lone awaited draw with 512 MiB of headroom can compile immediately");
+	Check(!admission.AdmitAwaitedForeground(now, Words, other, now), "the lower margin cannot admit a second compilation");
+
+	const auto starved = now + ManifestAdmission::StarveWait;
+	Check(!admission.Admit(starved, Words, true, other, now) && admission.Reserved().has_value(),
+	      "background work can reserve room while the awaited draw is running");
+	admission.Finish(*ticket);
+	Check(!admission.AdmitAwaitedForeground(starved, Words, caller, starved), "an awaited draw respects an existing reservation");
+}
+
 void TitleJobsDoNotWaitForStartupJobs() {
 	constexpr uint64_t GiB = ManifestAdmission::GiB;
 	const auto now = ManifestAdmission::Clock::time_point {};
@@ -762,6 +798,7 @@ int main() {
 	ModuleScheduling();
 	VideoWait();
 	MemoryAdmission();
+	AwaitedDriverAdmission();
 	TitleJobsDoNotWaitForStartupJobs();
 	DriverCompilationsCappedWhileTitleRuns();
 	PromotedJobsKeepTheCap();

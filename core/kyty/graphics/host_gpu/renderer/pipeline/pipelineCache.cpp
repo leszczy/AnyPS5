@@ -3908,7 +3908,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 		}
 #endif
 		if (!cache_hit) {
-			const auto ticket = AdmitWorker(stop, words, true);
+			const auto ticket = AdmitWorker(stop, words, true, job.awaited);
 			if (!ticket) return;
 			if (job.compute) {
 #if defined(ANYPS5_KYTY)
@@ -4957,7 +4957,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 				LogRuntimePipelineMiss("graphics", "queued", GraphicsPipelineKeyHash {}(key), stall_hash);
 				CaptureQueuedPipeline(key, command.GetShaders());
 #endif
-				QueueAsyncPipeline({.key = key, .stages = stages});
+				QueueAsyncPipeline({.key = key, .stages = stages, .awaited = true});
 #if defined(ANYPS5_KYTY)
 				wait_from  = std::chrono::steady_clock::now();
 				wait_until = probe_now ? wait_from : wait_from + PipelineWait;

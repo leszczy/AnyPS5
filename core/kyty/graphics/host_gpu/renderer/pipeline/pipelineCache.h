@@ -879,6 +879,7 @@ private:
 		GraphicsPipelineKey                key {};
 		std::array<const ShaderModule*, 4> stages {};
 		const ShaderModule*                module  = nullptr;
+		bool                               awaited = false;
 		bool                               library = false;
 	};
 	std::deque<AsyncPipelineJob> m_restore_jobs;
@@ -1131,7 +1132,7 @@ private:
 		uint64_t m_ticket = 0;
 	};
 
-	CompilationTicket AdmitWorker(const std::stop_token& stop, size_t words, bool driver);
+	CompilationTicket AdmitWorker(const std::stop_token& stop, size_t words, bool driver, bool awaited = false);
 	CompilationTicket AdmitOptimization(const std::stop_token& stop, size_t words);
 	struct ManifestStateDeleter {
 		void operator()(ManifestState* state) const;

@@ -490,14 +490,15 @@ struct PipelineCache::ManifestState {
 		            finished.driver, finished.light, built - modules, created - previous);
 	}
 
-	enum class Source { Manifest, Runtime, Optimization };
+	enum class Source { Manifest, Runtime, AwaitedRuntime, Optimization };
 
 	CompilationTicket Admit(const std::stop_token& stop, size_t words, bool driver, Source source = Source::Manifest,
 	                        const std::function<bool()>& wanted = {}, bool* deferred = nullptr) {
 		std::unique_lock lock(mutex);
 		const auto since      = std::chrono::steady_clock::now();
 		const auto caller     = std::this_thread::get_id();
-		const bool foreground = source == Source::Runtime;
+		const bool awaited    = source == Source::AwaitedRuntime;
+		const bool foreground = awaited || source == Source::Runtime;
 		bool       urgent     = false;
 		bool       parked     = false;
 		if (foreground) admission.NoteForegroundWaiting(true);
@@ -529,6 +530,7 @@ struct PipelineCache::ManifestState {
 			const auto now = std::chrono::steady_clock::now();
 			SampleAdmission(now);
 			const auto ticket = source == Source::Optimization ? admission.AdmitOptimization(now, words)
+			                    : awaited    ? admission.AdmitAwaitedForeground(now, words, caller, since)
 			                    : foreground ? admission.AdmitForeground(now, words, driver, caller, since)
 			                    : urgent     ? admission.AdmitPromoted(now, words, driver, caller, since)
 			                                 : admission.Admit(now, words, driver, caller, since);
@@ -687,8 +689,10 @@ void PipelineCache::CompilationTicket::Reset() {
 	if (m_state != nullptr) std::exchange(m_state, nullptr)->Release(m_ticket);
 }
 
-PipelineCache::CompilationTicket PipelineCache::AdmitWorker(const std::stop_token& stop, size_t words, bool driver) {
-	return m_manifest->Admit(stop, words, driver, ManifestState::Source::Runtime);
+PipelineCache::CompilationTicket PipelineCache::AdmitWorker(const std::stop_token& stop, size_t words, bool driver,
+                                                           bool awaited) {
+	return m_manifest->Admit(stop, words, driver, awaited ? ManifestState::Source::AwaitedRuntime
+	                                                      : ManifestState::Source::Runtime);
 }
 
 PipelineCache::CompilationTicket PipelineCache::AdmitOptimization(const std::stop_token& stop, size_t words) {

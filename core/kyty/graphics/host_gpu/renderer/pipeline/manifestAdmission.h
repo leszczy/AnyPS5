@@ -38,6 +38,7 @@ public:
 	static constexpr uint64_t BaseBytes         = 256 * MiB;
 	static constexpr uint64_t MinDriverBytes    = 256 * MiB;
 	static constexpr uint64_t LoneMargin        = 2 * GiB;
+	static constexpr uint64_t AwaitedMargin     = 512 * MiB;
 	static constexpr double   FirstBytesPerWord = 6144.0;
 	static constexpr double   MinBytesPerWord   = 768.0;
 	static constexpr double   MaxBytesPerWord   = 65536.0;
@@ -145,6 +146,17 @@ public:
 	                                                      std::thread::id caller, Clock::time_point waiting_since,
 	                                                      int thread = CurrentThread()) {
 		return AdmitAs(now, words, driver, caller, waiting_since, thread, Class::Foreground);
+	}
+
+	[[nodiscard]] std::optional<uint64_t> AdmitAwaitedForeground(Clock::time_point now, size_t words,
+	                                                           std::thread::id caller, Clock::time_point waiting_since,
+	                                                           int thread = CurrentThread()) {
+		if (!m_closed && m_playing && m_promoted_waiting != 0) {
+			if (m_reservation && m_reservation->caller == caller) m_reservation.reset();
+			m_refusal = Refusal::Driver;
+			return std::nullopt;
+		}
+		return AdmitAs(now, words, true, caller, waiting_since, thread, Class::Foreground, true);
 	}
 
 	[[nodiscard]] std::optional<uint64_t> AdmitPromoted(Clock::time_point now, size_t words, bool driver,
@@ -325,10 +337,10 @@ private:
 	}
 
 	[[nodiscard]] std::optional<uint64_t> AdmitAs(Clock::time_point now, size_t words, bool driver, std::thread::id caller,
-	                                              Clock::time_point waiting_since, int thread, Class cls) {
+	                                              Clock::time_point waiting_since, int thread, Class cls, bool awaited = false) {
 		const bool foreground = cls != Class::Background;
 		const auto estimate   = Estimate(words, driver);
-		m_refusal             = Decide(now, estimate, caller, waiting_since, foreground);
+		m_refusal             = Decide(now, estimate, caller, waiting_since, foreground, awaited);
 		if (m_refusal == Refusal::None && cls != Class::Foreground && driver && m_playing) {
 			m_refusal = DecideDriver(now, words, caller, waiting_since, cls);
 		}
@@ -349,7 +361,7 @@ private:
 	}
 
 	Refusal Decide(Clock::time_point now, uint64_t estimate, std::thread::id caller, Clock::time_point waiting_since,
-	               bool foreground) {
+	               bool foreground, bool awaited) {
 		if (m_closed) return Refusal::Closed;
 		if (m_reservation && m_reservation->caller == caller) m_reservation->seen = now;
 		const auto running = foreground ? m_foreground_jobs : static_cast<uint32_t>(m_jobs.size());
@@ -359,6 +371,8 @@ private:
 		const bool other_reserved = m_reservation && m_reservation->caller != caller;
 		const auto reserved       = other_reserved ? static_cast<int64_t>(m_reservation->bytes) : 0;
 		if (static_cast<int64_t>(estimate) + reserved <= Room()) return Refusal::None;
+		if (awaited && m_playing && m_jobs.empty() && !other_reserved &&
+		    estimate + AwaitedMargin <= m_sample.available) return Refusal::None;
 		const auto waited = now - waiting_since;
 		if (m_jobs.empty() && !other_reserved && (estimate + LoneMargin <= m_sample.available ||
 		                                       (waited >= LoneWait && estimate <= m_sample.available))) {
