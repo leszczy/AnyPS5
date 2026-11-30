@@ -76,6 +76,23 @@ constexpr uint32_t MinRuntimeStateCapacity      = 4096;
 constexpr uint32_t RuntimeResolutionElements    = 1u << 18u;
 constexpr uint64_t IdleTableFrames              = 8;
 
+#if defined(_WIN32)
+bool ExactLargeRuntimeTableCapacity(const GraphicContext& graphics) {
+	const auto& device = graphics.GetPhysicalDeviceProperties();
+	if (device.vendorID != 0x10de || device.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) return false;
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_TABLE_RUNTIME_EXACT_CAPACITY");
+		if (value == nullptr || value[0] == '\0' || std::string_view(value) == "0") return false;
+		if (std::string_view(value) != "1") {
+			EXIT("invalid KYTY_TABLE_RUNTIME_EXACT_CAPACITY: %s (0 or 1)\n", value);
+		}
+		::Log::WriteToConsoleAndLog("[kyty-runtime-tables] exact capacity enabled for large Windows NVIDIA sets\n");
+		return true;
+	}();
+	return enabled;
+}
+#endif
+
 bool SameGuestRange(const GuestRange& a, const GuestRange& b) {
 	return a.address == b.address && a.size == b.size;
 }
@@ -2637,7 +2654,15 @@ void RenderExecutor::BuildRuntimeTableState(RuntimeTableState& state, uint32_t t
 		m_runtime_state_descriptors -= std::min(m_runtime_state_descriptors, uint64_t {state.capacity} * state.ring.size());
 		state.ring.clear();
 		state.current  = UINT32_MAX;
-		state.capacity = std::min(m_context.GetGraphics().runtime_table_limit, std::max(std::bit_ceil(total), MinRuntimeStateCapacity));
+		const auto& graphics = m_context.GetGraphics();
+		auto capacity = std::max(std::bit_ceil(total), MinRuntimeStateCapacity);
+#if defined(_WIN32)
+		if (total >= ShaderRecompiler::IR::MaxIndirectDescriptorProbes / 2u &&
+		    ExactLargeRuntimeTableCapacity(graphics)) {
+			capacity = total;
+		}
+#endif
+		state.capacity = std::min(graphics.runtime_table_limit, capacity);
 	}
 	state.total = total;
 	state.elements.assign(total, nullptr);
