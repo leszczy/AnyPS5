@@ -1092,7 +1092,8 @@ bool PipelineCache::ManifestStartupLoading() const {
 }
 
 bool PipelineCache::LoadStartupComputeNow(const ShaderModule& module) {
-	if (m_manifest == nullptr || !m_manifest_warm || !m_compile_compute_pipelines || !HasShaderModule(module)) return false;
+	if (m_graphics.precache_rebuild_vulkan || m_manifest == nullptr || !m_manifest_warm ||
+	    !m_compile_compute_pipelines || !HasShaderModule(module)) return false;
 	auto& state = *m_manifest;
 	{
 		std::unique_lock lock(m_async_mutex);
@@ -4151,7 +4152,8 @@ void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, cons
 	bool        deferred = false;
 	(void)RunDroppable(state.dropped, false, stage->info.shader_hash, 0,
 	                   fmt::format("library of stage {:016x}", stage->info.shader_hash), [&] {
-		if (!resumed && m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
+		if (!resumed && !m_graphics.precache_rebuild_vulkan &&
+		    m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
 		if (const auto ticket = state.Admit(stop, stage->spirv_words, true, ManifestState::Source::Manifest, {},
 		                                    Deferrable(&deferred))) {
 			(void)m_libraries->PrepareStage(job.key, job.stages, job.native, true);
@@ -4309,7 +4311,7 @@ void PipelineCache::PrepareManifestLibraries(const GraphicsPipelineKey& key, con
 	bool deferred = false;
 	(void)RunDroppable(state.dropped, from_assets, stages[0]->info.shader_hash, key_hash,
 	                   fmt::format("libraries of pipeline {:016x}", key_hash), [&] {
-		if (!resumed && m_libraries->PrepareRecorded(key, stages, false)) return;
+		if (!resumed && !m_graphics.precache_rebuild_vulkan && m_libraries->PrepareRecorded(key, stages, false)) return;
 		if (const auto ticket = state.Admit(stop, words, true, ManifestState::Source::Manifest, {},
 		                                    Deferrable(&deferred))) {
 			(void)m_libraries->PrepareRecorded(key, stages, true);
@@ -4349,7 +4351,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	bool admitted  = true;
 	bool       deferred = false;
 	const bool ran   = RunDroppable(state.dropped, from_assets, module.info.shader_hash, 0, what, [&] {
-		if (!resumed) {
+		if (!resumed && !m_graphics.precache_rebuild_vulkan) {
 			vk::Result lookup_result = vk::Result::eSuccess;
 			cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
 			                                checkpoint_prediction ? &lookup_result : nullptr);
@@ -4369,8 +4371,11 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		const auto ticket = state.Admit(stop, module.spirv_words, true, ManifestState::Source::Manifest,
 		                                [&] { return state.compute_promotion.Wanted(module.id); },
 		                                Deferrable(&deferred));
-		admitted          = static_cast<bool>(ticket);
-		if (admitted) CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache, ComputePipelineCacheMode::KnownMiss);
+		admitted = static_cast<bool>(ticket);
+		if (admitted) {
+			const auto mode = m_graphics.precache_rebuild_vulkan ? ComputePipelineCacheMode::Full : ComputePipelineCacheMode::KnownMiss;
+			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache, mode);
+		}
 	}) && admitted;
 	if (deferred) {
 		state.Defer({.run    = [this, &module, from_assets](const std::stop_token& token) {

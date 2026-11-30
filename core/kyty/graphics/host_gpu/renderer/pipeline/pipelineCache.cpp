@@ -5078,6 +5078,7 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 #if defined(ANYPS5_KYTY)
 bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
                                               const std::array<const ShaderModule*, 4>& stages, bool allow_link) {
+	if (m_graphics.precache_rebuild_vulkan) return false;
 	const bool cached = m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr;
 	const bool linked = allow_link && m_libraries != nullptr && PipelineLibraries::Eligible(stages);
 	if (!cached && !linked) {
@@ -5105,7 +5106,7 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
                                                const std::array<const ShaderModule*, 4>& stages) {
 	auto& route = PipelineRouteNote();
-	if (m_libraries == nullptr) {
+	if (m_libraries == nullptr || m_graphics.precache_rebuild_vulkan) {
 		route = "whole";
 		return false;
 	}
