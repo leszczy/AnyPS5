@@ -40,6 +40,7 @@ public:
 	static constexpr uint64_t SpareIdleTrims        = 120;
 
 private:
+	friend struct DescriptorPoolOversizeTestAccess;
 	friend struct VramBudgetTestAccess;
 	friend struct RuntimeTablePoolsTestAccess;
 
@@ -56,11 +57,19 @@ private:
 		uint64_t                            retired_trim = 0;
 	};
 
+	struct OneShotAllocation {
+		vk::DescriptorSet set;
+		vk::Result        result;
+		const char*       operation;
+	};
+
 	[[nodiscard]] bool Allocate(vk::DescriptorSetLayout layout, Batch& batch);
 	[[nodiscard]] vk::DescriptorSet AllocateOneShot(vk::DescriptorSetLayout layout, vk::Result previous_result);
 	[[nodiscard]] vk::DescriptorSet AllocateOneShot(vk::DescriptorSetLayout layout,
 	                                               std::span<const vk::DescriptorPoolSize> sizes,
 	                                               const void* next, vk::Result previous_result);
+	[[nodiscard]] OneShotAllocation TryAllocateOneShot(vk::DescriptorSetLayout layout,
+	                                                   std::span<const vk::DescriptorPoolSize> sizes, const void* next);
 	[[nodiscard]] size_t ReclaimCompletedOneShotPools();
 	[[nodiscard]] const std::vector<vk::DescriptorPoolSize>&
 	     LayoutSizes(vk::DescriptorSetLayout layout);

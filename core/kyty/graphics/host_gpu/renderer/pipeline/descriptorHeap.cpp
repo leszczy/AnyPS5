@@ -24,11 +24,12 @@ constexpr std::array DescriptorPoolSizes = {
     vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 1024},
 };
 
-constexpr uint32_t LargeSetsPerPool      = 4;
-constexpr uint32_t TablePoolDescriptors  = 1u << 18u;
-constexpr size_t   SpareTablePools       = 4;
-constexpr uint32_t TablePoolSets         = 256;
-constexpr uint32_t MinRuntimeTableImages = 4096;
+constexpr uint32_t LargeSetsPerPool             = 4;
+constexpr uint32_t ExactTransientSampledImages = 32768u;
+constexpr uint32_t TablePoolDescriptors         = 1u << 18u;
+constexpr size_t   SpareTablePools              = 4;
+constexpr uint32_t TablePoolSets                = 256;
+constexpr uint32_t MinRuntimeTableImages        = 4096;
 
 std::mutex                                                                       g_layout_mutex;
 std::unordered_map<vk::DescriptorSetLayout, std::vector<vk::DescriptorPoolSize>> g_layout_sizes;
@@ -306,11 +307,22 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	if (batch.size != 0) {
 		return batch.sets[--batch.size];
 	}
+	const auto& needs   = LayoutSizes(layout);
+	const auto sampled = std::ranges::find(needs, vk::DescriptorType::eSampledImage, &vk::DescriptorPoolSize::type);
+	if (sampled != needs.end() && sampled->descriptorCount >= ExactTransientSampledImages) {
+		(void)ReclaimCompletedOneShotPools();
+		const auto exact = TryAllocateOneShot(layout, needs, nullptr);
+		if (exact.result == vk::Result::eSuccess) return exact.set;
+		if (!DescriptorMemoryPressure(exact.result) && !DescriptorPoolFull(exact.result)) {
+			EXIT("exact transient descriptor %s failed: %s (%u sampled images)\n",
+			     exact.operation, vk::to_string(exact.result).c_str(), sampled->descriptorCount);
+		}
+	}
+
 	if (Allocate(layout, batch)) {
 		return batch.sets[--batch.size];
 	}
 
-	const auto& needs = LayoutSizes(layout);
 	RetireCurrentPool();
 	if (!m_master_semaphore.IsFree(m_pending_pools.front().second)) {
 		m_master_semaphore.Refresh();
@@ -526,6 +538,16 @@ vk::DescriptorSet DescriptorHeap::AllocateOneShot(vk::DescriptorSetLayout layout
 	    "[kyty-descriptors] trying a one-shot descriptor pool after {}. Layout:{}\n",
 	    vk::to_string(previous_result), counts));
 
+	const auto one_shot = TryAllocateOneShot(layout, sizes, next);
+	if (one_shot.result != vk::Result::eSuccess) {
+		EXIT("one-shot descriptor %s failed: %s (layout:%s)\n", one_shot.operation,
+		     vk::to_string(one_shot.result).c_str(), counts.c_str());
+	}
+	return one_shot.set;
+}
+
+DescriptorHeap::OneShotAllocation DescriptorHeap::TryAllocateOneShot(
+    vk::DescriptorSetLayout layout, std::span<const vk::DescriptorPoolSize> sizes, const void* next) {
 	vk::DescriptorPoolCreateInfo create {};
 	create.maxSets       = 1;
 	create.poolSizeCount = static_cast<uint32_t>(sizes.size());
@@ -533,8 +555,7 @@ vk::DescriptorSet DescriptorHeap::AllocateOneShot(vk::DescriptorSetLayout layout
 	vk::DescriptorPool pool;
 	const auto pool_result = MemoryTelemetry::Create(m_graphics.device, create, pool);
 	if (pool_result != vk::Result::eSuccess) {
-		EXIT("one-shot descriptor pool creation failed: %s (layout:%s)\n",
-		     vk::to_string(pool_result).c_str(), counts.c_str());
+		return {nullptr, pool_result, "pool creation"};
 	}
 
 	vk::DescriptorSetAllocateInfo allocate {};
@@ -546,12 +567,11 @@ vk::DescriptorSet DescriptorHeap::AllocateOneShot(vk::DescriptorSetLayout layout
 	const auto result = m_graphics.device.allocateDescriptorSets(&allocate, &set);
 	if (result != vk::Result::eSuccess) {
 		MemoryTelemetry::Destroy(m_graphics.device, pool);
-		EXIT("one-shot descriptor set allocation failed: %s (layout:%s)\n",
-		     vk::to_string(result).c_str(), counts.c_str());
+		return {nullptr, result, "set allocation"};
 	}
 
 	m_one_shot_pools.emplace_back(pool, m_master_semaphore.CurrentTick());
-	return set;
+	return {set, result, nullptr};
 }
 
 void DescriptorHeap::CreateDescriptorPool(std::span<const vk::DescriptorPoolSize> sizes) {
