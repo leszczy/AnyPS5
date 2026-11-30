@@ -48,6 +48,8 @@ struct RecycledImage {
 
 constexpr size_t   RecycledImagesMax     = 32;
 constexpr uint64_t RecycledImageBytesMax = 256ull * 1024 * 1024;
+constexpr uint64_t LargeHeap             = 4ull << 30u;
+constexpr uint64_t LargeHeapBlockSize    = 64ull << 20u;
 
 std::mutex                 g_recycled_mutex;
 std::vector<RecycledImage> g_recycled;
@@ -194,7 +196,6 @@ static uint64_t MemoryBudgetCap() {
 
 static std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> HeapSizeLimits(const GraphicContext& graphics) {
 	constexpr uint64_t DesktopReserve = 3072ull << 20u;
-	constexpr uint64_t LargeHeap      = 4ull << 30u;
 	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> limits {};
 	limits.fill(VK_WHOLE_SIZE);
 	if (graphics.physical_device_properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu) {
@@ -245,7 +246,7 @@ bool GraphicContext::CreateAllocator() {
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
-	info.preferredLargeHeapBlockSize = 64ull * 1024 * 1024;
+	info.preferredLargeHeapBlockSize = LargeHeapBlockSize;
 	const auto heap_limits = HeapSizeLimits(*this);
 	info.pHeapSizeLimit    = heap_limits.data();
 
@@ -486,6 +487,57 @@ static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 	return graphics.NonDeviceLocalMemoryTypes();
 }
 
+#if defined(_WIN32)
+struct LocalTextureSpillPlan {
+	uint32_t types    = 0;
+	uint64_t growth   = 0;
+	uint64_t headroom = 0;
+};
+
+static LocalTextureSpillPlan LocalTextureSpillTypes(const GraphicContext& graphics,
+                                                  const vk::ImageCreateInfo& image_info) {
+	constexpr auto unsupported_flags = vk::ImageCreateFlagBits::eSparseBinding |
+	                                   vk::ImageCreateFlagBits::eSparseResidency |
+	                                   vk::ImageCreateFlagBits::eSparseAliased |
+	                                   vk::ImageCreateFlagBits::eDisjoint |
+	                                   vk::ImageCreateFlagBits::eProtected;
+	const auto& device = graphics.GetPhysicalDeviceProperties();
+	if (device.vendorID != 0x10de || device.deviceType != vk::PhysicalDeviceType::eDiscreteGpu ||
+	    !graphics.memory_budget_ext_enabled || !graphics.maintenance4_enabled || image_info.pNext != nullptr ||
+	    image_info.tiling != vk::ImageTiling::eOptimal || (image_info.flags & unsupported_flags) ||
+	    !(image_info.usage & vk::ImageUsageFlagBits::eSampled)) {
+		return {};
+	}
+
+	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
+	const auto requirements = graphics.device.getImageMemoryRequirements(query).memoryRequirements;
+	LocalTextureSpillPlan plan {.growth = std::max<uint64_t>(requirements.size, LargeHeapBlockSize)};
+	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget {};
+	vk::PhysicalDeviceMemoryProperties2 memory {.pNext = &budget};
+	graphics.physical_device.getMemoryProperties2(&memory);
+	const VkPhysicalDeviceMemoryProperties* limited = nullptr;
+	vmaGetMemoryProperties(graphics.allocator, &limited);
+	std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> spill_budgets {};
+	vmaGetHeapBudgets(graphics.spill_allocator, spill_budgets.data());
+	for (uint32_t type = 0; type < memory.memoryProperties.memoryTypeCount; ++type) {
+		const auto bit = uint32_t {1} << type;
+		if ((requirements.memoryTypeBits & bit) == 0) continue;
+		const auto heap = memory.memoryProperties.memoryTypes[type].heapIndex;
+		const auto& properties = memory.memoryProperties.memoryHeaps[heap];
+		if (!(properties.flags & vk::MemoryHeapFlagBits::eDeviceLocal) || properties.size < LargeHeap ||
+		    limited->memoryHeaps[heap].size >= properties.size) {
+			continue;
+		}
+		const auto usage = std::max<uint64_t>(budget.heapUsage[heap], spill_budgets[heap].usage);
+		const auto target = LocalMemoryBudget::Target(budget.heapBudget[heap], usage, properties.size, std::nullopt);
+		const auto headroom = target - std::min(target, usage);
+		plan.headroom = std::max(plan.headroom, headroom);
+		if (plan.growth <= headroom) plan.types |= bit;
+	}
+	return plan;
+}
+#endif
+
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
                                  ImageAllocation allocation) {
 	KYTY_PROFILER_FUNCTION();
@@ -525,7 +577,11 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		VkResult main_retry_result = VK_RESULT_MAX_ENUM;
 		VkResult host_fallback_result = VK_RESULT_MAX_ENUM;
 		VkResult unrestricted_fallback_result = VK_RESULT_MAX_ENUM;
+		VkResult local_fallback_result = VK_RESULT_MAX_ENUM;
 		uint32_t host_fallback_types = 0;
+		uint32_t local_fallback_types = 0;
+		uint64_t local_fallback_headroom = 0;
+		uint64_t local_fallback_growth = 0;
 		const bool texture = heap_texture ||
 		                     (allocation == ImageAllocation::Texture && category != MemoryTelemetry::Kind::Depth);
 		const uint32_t pressure_spill_types = texture ? TextureSpillTypes(*this) : 0;
@@ -574,6 +630,34 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 				    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
 				result = static_cast<vk::Result>(unrestricted_fallback_result);
 			}
+#if defined(_WIN32)
+			if (texture && category != MemoryTelemetry::Kind::Depth && main_retry_result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+			    host_fallback_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+				static std::mutex local_spill_mutex;
+				std::scoped_lock lock(local_spill_mutex);
+				const auto plan = LocalTextureSpillTypes(*this, image_info);
+				local_fallback_types = plan.types;
+				local_fallback_headroom = plan.headroom;
+				local_fallback_growth = plan.growth;
+				if (plan.types != 0) {
+					spill_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+					spill_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+					spill_info.memoryTypeBits = plan.types;
+					local_fallback_result =
+					    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
+					result = static_cast<vk::Result>(local_fallback_result);
+					if (result == vk::Result::eSuccess) {
+						static std::atomic<uint32_t> local_reported {0};
+						if (local_reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+							std::fprintf(stderr,
+							             "[kyty-image-alloc] local fallback succeeded type=%u bytes=%" PRIu64
+							             " headroom=%" PRIu64 " growth=%" PRIu64 "\n",
+							             info.memoryType, uint64_t {info.size}, plan.headroom, plan.growth);
+						}
+					}
+				}
+			}
+#endif
 			if (result == vk::Result::eSuccess) {
 				image.spilled = true;
 				static std::atomic<uint32_t> reported {0};
@@ -589,14 +673,17 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			    "[kyty-image-alloc] failed result=%d allocation=%u extent=%ux%ux%u format=%d type=%d "
 			    "tiling=%d usage=0x%x flags=0x%x mips=%u layers=%u samples=0x%x "
 			    "pressure_spill=%d pressure_spill_types=0x%x main=%d main_retry=%d "
-			    "host_fallback=%d host_fallback_types=0x%x unrestricted_fallback=%d unattempted=%d\n",
+			    "host_fallback=%d host_fallback_types=0x%x unrestricted_fallback=%d "
+			    "local_fallback=%d local_fallback_types=0x%x local_fallback_headroom=%" PRIu64
+			    " local_fallback_growth=%" PRIu64 " unattempted=%d\n",
 			    static_cast<int>(result), static_cast<unsigned>(allocation), create->extent.width,
 			    create->extent.height, create->extent.depth, static_cast<int>(create->format),
 			    static_cast<int>(create->imageType), static_cast<int>(create->tiling), create->usage,
 			    create->flags, create->mipLevels, create->arrayLayers, static_cast<unsigned>(create->samples),
 			    static_cast<int>(pressure_spill_result), pressure_spill_types, static_cast<int>(main_result),
 			    static_cast<int>(main_retry_result), static_cast<int>(host_fallback_result), host_fallback_types,
-			    static_cast<int>(unrestricted_fallback_result), static_cast<int>(VK_RESULT_MAX_ENUM));
+			    static_cast<int>(unrestricted_fallback_result), static_cast<int>(local_fallback_result),
+			    local_fallback_types, local_fallback_headroom, local_fallback_growth, static_cast<int>(VK_RESULT_MAX_ENUM));
 			image.image = native_image;
 			LogMemoryBudget();
 			return false;
