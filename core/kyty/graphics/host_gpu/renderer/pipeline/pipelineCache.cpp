@@ -1343,6 +1343,32 @@ ShaderModule* PipelineCache::Program::MatchModule(uint32_t push_data_cursor) {
 	return &*found;
 }
 
+#if defined(ANYPS5_KYTY)
+constexpr auto LargeGraphicsTable = ShaderRecompiler::IR::MaxIndirectDescriptorProbes / 2u;
+
+const ShaderModule* PipelineCache::Program::CompactGraphicsModule(
+    const ShaderRecompiler::IR::SrtRuntime& runtime, ShaderRecompiler::IR::ResourceSnapshot& snapshot,
+    const ShaderRecompiler::IR::ResourceSpecialization& shape, uint32_t push_data_cursor) const {
+	for (const auto& candidate: modules) {
+		const auto& layout = candidate.info.bindings;
+		if (!HasShaderModule(candidate) ||
+		    layout.push_data_start_dword != ShaderRecompiler::IR::PushData::StartFor(
+		        push_data_cursor, layout.ShaderDataDwords()) ||
+		    SampledDescriptorDemandOf(std::array {&candidate}).sampled_images >= LargeGraphicsTable) {
+			continue;
+		}
+		if (candidate.specialization == shape) return &candidate;
+		ShaderRecompiler::IR::ResourceSnapshot rebound;
+		if (candidate.info.info.uses_image_heap && ShaderRecompiler::IR::MaterializeGraphicsTableHeapVariant(
+		        resource_plan, runtime, snapshot, shape, candidate.specialization, rebound)) {
+			snapshot = std::move(rebound);
+			return &candidate;
+		}
+	}
+	return nullptr;
+}
+#endif
+
 void PipelineCache::AddedModule(const ProgramKey& key, const Program& program,
                                 const ShaderModule& module, const std::vector<uint32_t>& spirv,
                                 const std::vector<uint32_t>&            plain_spirv,
@@ -1820,16 +1846,18 @@ const ShaderModule* PipelineCache::GetRuntimeBufferProgram(const ShaderParams& p
 
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetRuntimeSamplerProgram(const ShaderParams& params, InputInfo& input_info,
-                                                            uint32_t& push_data_cursor) {
+                                                            uint32_t& push_data_cursor,
+                                                            bool* captured_image_table) {
 	m_runtime_samplers = true;
-	const auto* module = GetProgram(params, input_info, push_data_cursor);
+	const auto* module = GetProgram(params, input_info, push_data_cursor, false, captured_image_table);
 	m_runtime_samplers = false;
 	return module;
 }
 
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
-                                              uint32_t& push_data_cursor, bool prefer_generic) {
+                                              uint32_t& push_data_cursor, bool prefer_generic,
+                                              bool* captured_image_table) {
 	if (m_foreground_compile.Cancelled()) return nullptr;
 	Common::SkipLog::Request(params.hash);
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
@@ -1858,6 +1886,43 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (found != m_program_cache.end()) {
 				auto& program = found->second;
 				const auto* module = program.GenericModule(push_data_cursor);
+#if defined(ANYPS5_KYTY)
+				if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+					if (module && captured_image_table && !m_queue_only &&
+					    ShaderRecompiler::IR::GraphicsTableHeapRetryEnabled() &&
+					    SampledDescriptorDemandOf(std::array {module}).sampled_images >= LargeGraphicsTable) {
+						const auto ordinary = m_program_cache.find(m_lookup_key);
+						if (ordinary != m_program_cache.end() && !ordinary->second.skip_dispatch &&
+						    ordinary->second.call_source == nullptr) {
+							auto& exact = ordinary->second;
+							const auto& ordinary_key = ordinary->first;
+							ShaderRecompiler::IR::ResourceSnapshot snapshot;
+							ShaderRecompiler::IR::ResourceSpecialization shape;
+							if (t_execute_unlocked) UnlockPrograms();
+							const bool materialized =
+							    ShaderRecompiler::IR::MaterializeResources(exact.resource_plan, runtime, snapshot, shape);
+							if (t_execute_unlocked) {
+								LockPrograms();
+								m_lookup_key = ordinary_key;
+							}
+							if (materialized) {
+								if (const auto* candidate = exact.CompactGraphicsModule(runtime, snapshot, shape, push_data_cursor)) {
+									exact.resources = std::move(snapshot);
+									exact.specialization = candidate->specialization;
+									input_info.stage = {.module = candidate, .resources = &exact.resources};
+									candidate->info.bindings.AdvancePushData(push_data_cursor);
+									*captured_image_table = true;
+									if (!std::exchange(exact.captured_graphics_heap_logged, true)) {
+										PipelineCacheLog("[kyty-graphics-table-route] compact-exact shader={:016x} module={:016x} generic={:016x}",
+										                 params.hash, candidate->id, module->id);
+									}
+									return candidate;
+								}
+							}
+						}
+					}
+				}
+#endif
 				if (module && ShaderRecompiler::IR::MaterializeGenericGraphics(program.resource_plan, runtime,
 				        program.resources, program.specialization, module->specialization)) {
 					input_info.stage = {.module = module, .resources = &program.resources};
@@ -1914,7 +1979,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if (entry != m_program_cache.end()) {
 		auto& cached = entry->second;
 		if (cached.skip_dispatch) {
-			if (cached.serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor);
+			if (cached.serve_runtime_samplers) {
+				return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table);
+			}
 			Common::SkipLog::Fail(cached.skip_cause, params.hash);
 			return nullptr;
 		}
@@ -1974,9 +2041,30 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (failed) {
 			skip_failure(cached.resource_plan);
 			if (retry_runtime_buffers) return GetRuntimeBufferProgram(params, input_info, push_data_cursor);
-			return retry_runtime_samplers ? GetRuntimeSamplerProgram(params, input_info, push_data_cursor) : nullptr;
+			return retry_runtime_samplers ?
+			    GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table) : nullptr;
 		}
 #if defined(ANYPS5_KYTY)
+		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+			if (captured_image_table && specialized && !m_queue_only &&
+			    cached.call_source == nullptr && ShaderRecompiler::IR::GraphicsTableHeapRetryEnabled() &&
+			    (module == nullptr || SampledDescriptorDemandOf(std::array<const ShaderModule*, 1> {module}).sampled_images >=
+			                              LargeGraphicsTable) &&
+			    std::ranges::any_of(cached.specialization.images, [](const auto& image) {
+				    return image.table_capacity >= LargeGraphicsTable;
+			    })) {
+				if (const auto* candidate = cached.CompactGraphicsModule(runtime, cached.resources,
+				        cached.specialization, push_data_cursor)) {
+					cached.specialization = candidate->specialization;
+					*captured_image_table = true;
+					if (!std::exchange(cached.captured_graphics_heap_logged, true)) {
+						PipelineCacheLog("[kyty-graphics-table-route] rebound shader={:016x} module={:016x}",
+						                 params.hash, candidate->id);
+					}
+					return bind(*candidate);
+				}
+			}
+		}
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			const bool generic = specialized && !m_queue_only && ShaderRecompiler::IR::GenericComputeVariants();
 			if (cached.fallback_pending && !m_in_flight.contains(entry->first)) cached.fallback_pending.reset();
@@ -2080,7 +2168,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #endif
 	const GuestClockHold clock_hold;
 	if (WaitForCompile(m_lookup_key)) {
-		return GetProgram(params, input_info, push_data_cursor, prefer_generic);
+		return GetProgram(params, input_info, push_data_cursor, prefer_generic, captured_image_table);
 	}
 
 #if defined(ANYPS5_KYTY)
@@ -2170,7 +2258,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	                          "PipelineCache::GetProgram", params.hash, 0,
 	                          [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS { built = build(); })) {
 		if (retry_runtime_buffers) return GetRuntimeBufferProgram(params, input_info, push_data_cursor);
-		if (retry_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor);
+		if (retry_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table);
 		return built;
 	}
 	const bool serve_runtime_samplers = ShaderRecompiler::IR::TakeRuntimeSamplerStop() && !runtime_samplers;
@@ -2200,12 +2288,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			program.skip_dispatch = true;
 			program.skip_cause    = Common::SkipLog::Cause::RecompilerStopped;
 		}
-		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor);
+		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table);
 	} else {
 		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch          = true,
 		                                               .serve_runtime_samplers = serve_runtime_samplers,
 		                                               .skip_cause             = Common::SkipLog::Cause::RecompilerStopped});
-		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor);
+		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor, captured_image_table);
 	}
 	return nullptr;
 #endif
@@ -2530,9 +2618,10 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 	                 Common::PathToString(m_driver_cache_path));
 }
 
-void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state, bool prefer_generic) {
+void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state, bool prefer_generic,
+                                        bool prefer_compact) {
 	ResolveGraphicsPrograms(command.GetRegisters(), command.GetUserConfig(), command.GetShaders(),
-	                        state, nullptr, prefer_generic);
+	                        state, nullptr, prefer_generic, prefer_compact);
 }
 
 bool PipelineCache::GetGraphicsProgramsAhead(const HW::Context&    context,
@@ -2556,7 +2645,8 @@ struct PipelineCache::ChainJob {
 bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
                                             const HW::UserConfig& user_config,
                                             const HW::Shader& shaders, DrawRenderState& state,
-                                            ProgramResolution* ahead, bool prefer_generic) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+                                            ProgramResolution* ahead, bool prefer_generic,
+                                            bool prefer_compact) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 	if (ahead == nullptr) Common::SkipLog::Request(0);
 	const auto& sh                = context.GetShaderRegisters();
 	const auto& vertex_regs       = shaders.GetVs();
@@ -2976,7 +3066,8 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 	}
 	if (pixel_active) {
 		auto push_data_cursor = PushData::GraphicsStageCursor(ShaderType::Pixel);
-		const auto* pixel_module = GetProgram(pixel_params, pixel_info, push_data_cursor, prefer_generic);
+		const auto* pixel_module = GetProgram(pixel_params, pixel_info, push_data_cursor, prefer_generic,
+		                                      prefer_compact ? &state.compact_pixel_layout : nullptr);
 		if (pixel_module == nullptr) {
 			vertex_info[0].stage = {};
 			return true;
@@ -3037,6 +3128,13 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			return nullptr;
 		}
 		NoteSubmitAheadLookup(key, entry != m_program_cache.end() ? &entry->second : nullptr);
+		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+			if (generic && ShaderRecompiler::IR::GraphicsTableHeapRetryEnabled() &&
+			    SampledDescriptorDemandOf(std::array {generic}).sampled_images >= LargeGraphicsTable) {
+				ahead.reads.Fail(AheadRefusal::Shape);
+				return nullptr;
+			}
+		}
 #endif
 		if (entry == m_program_cache.end() && ahead.stages != ProgramResolution::MaxStages) {
 #if defined(ANYPS5_KYTY)
@@ -4779,7 +4877,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 						return ready;
 					}
 				}
-				if (!claimed && m_libraries != nullptr && !m_unlinkable_graphics.contains(key) &&
+				if (!state.compact_pixel_layout && !claimed && m_libraries != nullptr &&
+				    !m_unlinkable_graphics.contains(key) &&
 				    m_libraries->Linkable(key, stages)) {
 					if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
 						return linked;

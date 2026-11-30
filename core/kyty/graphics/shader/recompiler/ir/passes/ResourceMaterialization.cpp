@@ -3718,6 +3718,73 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	return MaterializeResourcesForViews(program, runtime, snapshot, specialization, {});
 }
 
+#if defined(ANYPS5_KYTY)
+bool GraphicsTableHeapRetryEnabled() {
+#if defined(_WIN32)
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PREFER_CAPTURED_GRAPHICS_TABLE_HEAP");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return enabled;
+#else
+	return false;
+#endif
+}
+
+bool MaterializeGraphicsTableHeapVariant(const ResourcePlan& program, const SrtRuntime& runtime,
+                                        const ResourceSnapshot& dense_snapshot,
+                                        const ResourceSpecialization& dense_specialization,
+                                        const ResourceSpecialization& candidate, ResourceSnapshot& rebound) {
+	const auto roots = program.info.images.size();
+	if (!GraphicsTableHeapRetryEnabled() || program.stage != ShaderType::Pixel || runtime.image_heap == nullptr ||
+	    runtime.record_load != nullptr || runtime.record_loads != nullptr || !runtime.call_words.empty() ||
+	    dense_specialization.images.size() < roots || candidate.images.size() < roots ||
+	    dense_specialization.buffers != candidate.buffers || dense_specialization.samplers != candidate.samplers) {
+		return false;
+	}
+	bool replaces_large_table = false;
+	for (uint32_t root = 0; root < roots; ++root) {
+		const auto& dense = dense_specialization.images[root];
+		if (dense.table_capacity == 0u || !candidate.images[root].heap) continue;
+		const auto& image = program.info.images[root];
+		const auto profile = ImageTableHeapProfile(image, SamplerSkipsDegamma(program, dense_snapshot, root));
+		if (dense.table_capacity == RuntimeTableCapacity || dense.table >= dense_snapshot.image_tables.size() ||
+		    !dense_snapshot.image_tables[dense.table] || dense.numeric_class != profile.numeric_class ||
+		    dense.dimension != profile.dimension || dense.cube != profile.cube || dense.skip_degamma != profile.skip_degamma ||
+		    dense.conversion_format != profile.conversion_format) {
+			return false;
+		}
+		replaces_large_table |= dense.table_capacity >= MaxIndirectDescriptorProbes / 2u;
+	}
+	if (!replaces_large_table) return false;
+
+	ResourceSnapshot staged;
+	ResourceSpecialization shape;
+	uint32_t unavailable_heap = UINT32_MAX;
+	const bool buffer_failure  = t_indirect_buffer_failure;
+	const bool sampler_failure = t_indirect_sampler_failure;
+	const bool materialized = MaterializeResourcesForViews(program, runtime, staged, shape, candidate.images,
+	                                                       &dense_snapshot, &dense_specialization, nullptr, &unavailable_heap);
+	t_indirect_buffer_failure  = buffer_failure;
+	t_indirect_sampler_failure = sampler_failure;
+	const bool same_inputs = staged.user_data == dense_snapshot.user_data && staged.buffers == dense_snapshot.buffers &&
+	                         staged.samplers == dense_snapshot.samplers;
+	if (!materialized || shape != candidate || !same_inputs) {
+		const auto* reason = unavailable_heap != UINT32_MAX ? "captured-heap-unavailable"
+		                     : !materialized ? "rematerialization-failed"
+		                     : shape != candidate ? "shape-mismatch" : "inputs-changed";
+		static thread_local std::set<std::pair<uint64_t, std::string_view>> reported;
+		if (reported.size() < 64u && reported.emplace(program.shader_hash, reason).second) {
+			fmt::print(stderr, "[kyty-graphics-table-heap] shader={:016x} reason={} root={}\n",
+			           program.shader_hash, reason, unavailable_heap == UINT32_MAX ? -1 : static_cast<int>(unavailable_heap));
+		}
+		return false;
+	}
+	rebound = std::move(staged);
+	return true;
+}
+#endif
+
 static bool StoresAtRunTimeFormat(const Format::BufferFormatInfo& format) {
 	if (format.component_count == 0u || format.packed_bitfield || format.byte_size == 0u) return false;
 	const auto bits = format.component_bits[0];

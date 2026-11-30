@@ -627,7 +627,8 @@ private:
 	                                                      const ShaderIndirectOffsets& indirect_offsets,
 	                                                      bool indirect_draw);
 	[[nodiscard]] bool PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_resolved,
-	                                          const DrawCallInfo& draw, DrawRenderState& state, bool prefer_generic = true);
+	                                          const DrawCallInfo& draw, DrawRenderState& state, bool prefer_generic = true,
+	                                          bool prefer_compact = true);
 	void               ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                       const DrawRenderState& state, const DrawEmitInfo& emit,
 	                                       const DrawIndexBufferSource& index_source);

@@ -389,6 +389,7 @@ struct DrawRenderState {
 	bool                                 primitive_restart_enable = false;
 	bool                                 ps_active                = false;
 	bool                                 ps_plain                 = false;
+	bool                                 compact_pixel_layout = false;
 	std::array<ShaderVertexInputInfo, 3> vertex_info;
 	ShaderPixelInputInfo                 ps_input_info;
 	ShaderIndirectOffsets                indirect_offsets;
@@ -512,7 +513,8 @@ public:
 		uint64_t                float_modes_generation = 0;
 	};
 
-	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state, bool prefer_generic = true);
+	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state, bool prefer_generic = true,
+	                         bool prefer_compact = true);
 	bool GetGraphicsProgramsAhead(const HW::Context& context, const HW::UserConfig& user_config,
 	                              const HW::Shader& shaders, DrawRenderState& state,
 	                              ProgramResolution& ahead);
@@ -642,6 +644,7 @@ private:
 		std::vector<uint64_t>      unserved_logged;
 		bool                       runtime_table_route_logged = false;
 		bool                       runtime_table_refusal_logged = false;
+		bool                       captured_graphics_heap_logged = false;
 		uint32_t                   fallback_wait  = 0;
 		bool                       fallback_known = false;
 		std::optional<ShaderRecompiler::IR::ResourceSpecialization> fallback_shape;
@@ -674,6 +677,10 @@ private:
 #if defined(ANYPS5_KYTY)
 		template <bool HasCalls>
 		ShaderModule* MatchModule(uint32_t push_data_cursor);
+		const ShaderModule* CompactGraphicsModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
+		                                          ShaderRecompiler::IR::ResourceSnapshot& snapshot,
+		                                          const ShaderRecompiler::IR::ResourceSpecialization& shape,
+		                                          uint32_t push_data_cursor) const;
 #endif
 	};
 
@@ -760,16 +767,18 @@ private:
 
 	bool ResolveGraphicsPrograms(const HW::Context& context, const HW::UserConfig& user_config,
 	                             const HW::Shader& shaders, DrawRenderState& state,
-	                             ProgramResolution* ahead, bool prefer_generic = true);
+	                             ProgramResolution* ahead, bool prefer_generic = true, bool prefer_compact = true);
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
-	                               uint32_t& push_data_cursor, bool prefer_generic = true) KYTY_REQUIRES(m_program_lock);
+	                               uint32_t& push_data_cursor, bool prefer_generic = true,
+	                               bool* captured_image_table = nullptr) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetRuntimeBufferProgram(const ShaderParams& params, InputInfo& input_info,
 	                                            uint32_t& push_data_cursor) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetRuntimeSamplerProgram(const ShaderParams& params, InputInfo& input_info,
-	                                             uint32_t& push_data_cursor) KYTY_REQUIRES(m_program_lock);
+	                                             uint32_t& push_data_cursor,
+	                                             bool* captured_image_table) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetAhead(const ShaderParams& params, InputInfo& input_info,
 	                             uint32_t& push_data_cursor, ProgramResolution& ahead)

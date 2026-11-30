@@ -974,6 +974,7 @@ static void ResetDrawRenderState(DrawRenderState& state, bool tessellation_stage
 	state.topology                 = vk::PrimitiveTopology::ePointList;
 	state.primitive_restart_enable = false;
 	state.ps_active                = false;
+	state.compact_pixel_layout      = false;
 	ValueInitialize(state.vertex_info[0]);
 	if (tessellation_stages) {
 		ValueInitialize(state.vertex_info[1]);
@@ -1851,7 +1852,7 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_resolved,
                                             const DrawCallInfo& draw,
-                                            DrawRenderState&    state, bool prefer_generic) {
+                                            DrawRenderState&    state, bool prefer_generic, bool prefer_compact) {
 	m_prepared_graphics_pipeline = nullptr;
 	m_context.GetImageHeap().BeginDraw();
 #if defined(ANYPS5_KYTY)
@@ -1860,7 +1861,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 	if (!shaders_resolved) {
 		const auto begin = Common::SteadyNs();
 		Common::SkipLog::Request(0);
-		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state, prefer_generic);
+		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state, prefer_generic, prefer_compact);
 		Bump(g_execute_resolve.here_ns[0], Common::SteadyNs() - begin);
 		Bump(g_execute_resolve.here[0][static_cast<size_t>(m_execute_cause)]);
 	}
@@ -1925,7 +1926,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 	};
 	const bool generic = (state.ps_active && generic_stage(state.ps_input_info.stage)) ||
 	    std::ranges::any_of(state.VertexStages(), generic_stage, &ShaderVertexInputInfo::stage);
-	if (generic) {
+	const bool compact = state.compact_pixel_layout;
+	if (generic || compact) {
 		m_prepared_graphics_pipeline =
 		    m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, *m_draw_targets, false, false, true);
 		if (m_prepared_graphics_pipeline != nullptr) return true;
@@ -1940,9 +1942,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 		state.indirect_draw = indirect;
 		m_draw_resource_key = 0;
 #if defined(ANYPS5_KYTY)
-		PipelineCache::NoteGenericServe(GenericServe::PipelineMissing);
+		if (generic) PipelineCache::NoteGenericServe(GenericServe::PipelineMissing);
 #endif
-		return PrepareDrawRenderState(buffer, false, draw, state, false);
+		return PrepareDrawRenderState(buffer, false, draw, state, compact && prefer_generic, false);
 	}
 	return true;
 }
