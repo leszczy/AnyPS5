@@ -489,9 +489,12 @@ static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 
 #if defined(_WIN32)
 struct LocalTextureSpillPlan {
-	uint32_t types    = 0;
-	uint64_t growth   = 0;
-	uint64_t headroom = 0;
+	uint32_t types       = 0;
+	uint32_t reuse_types = 0;
+	uint64_t required    = 0;
+	uint64_t growth      = 0;
+	uint64_t headroom    = 0;
+	uint64_t reuse_slack = 0;
 };
 
 static LocalTextureSpillPlan LocalTextureSpillTypes(const GraphicContext& graphics,
@@ -510,8 +513,12 @@ static LocalTextureSpillPlan LocalTextureSpillTypes(const GraphicContext& graphi
 	}
 
 	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
-	const auto requirements = graphics.device.getImageMemoryRequirements(query).memoryRequirements;
-	LocalTextureSpillPlan plan {.growth = std::max<uint64_t>(requirements.size, LargeHeapBlockSize)};
+	const auto details = graphics.device.getImageMemoryRequirements<vk::MemoryRequirements2,
+	                                                               vk::MemoryDedicatedRequirements>(query);
+	const auto& requirements = details.get<vk::MemoryRequirements2>().memoryRequirements;
+	const bool can_reuse = !details.get<vk::MemoryDedicatedRequirements>().requiresDedicatedAllocation;
+	LocalTextureSpillPlan plan {.required = requirements.size,
+	                           .growth = std::max<uint64_t>(requirements.size, LargeHeapBlockSize)};
 	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget {};
 	vk::PhysicalDeviceMemoryProperties2 memory {.pNext = &budget};
 	graphics.physical_device.getMemoryProperties2(&memory);
@@ -533,6 +540,12 @@ static LocalTextureSpillPlan LocalTextureSpillTypes(const GraphicContext& graphi
 		const auto headroom = target - std::min(target, usage);
 		plan.headroom = std::max(plan.headroom, headroom);
 		if (plan.growth <= headroom) plan.types |= bit;
+		if (can_reuse) {
+			const auto& stats = spill_budgets[heap].statistics;
+			const auto slack = stats.blockBytes - std::min(stats.blockBytes, stats.allocationBytes);
+			plan.reuse_slack = std::max(plan.reuse_slack, slack);
+			if (plan.required <= slack) plan.reuse_types |= bit;
+		}
 	}
 	return plan;
 }
@@ -578,10 +591,14 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		VkResult host_fallback_result = VK_RESULT_MAX_ENUM;
 		VkResult unrestricted_fallback_result = VK_RESULT_MAX_ENUM;
 		VkResult local_fallback_result = VK_RESULT_MAX_ENUM;
+		VkResult local_reuse_result = VK_RESULT_MAX_ENUM;
 		uint32_t host_fallback_types = 0;
 		uint32_t local_fallback_types = 0;
+		uint32_t local_reuse_types = 0;
 		uint64_t local_fallback_headroom = 0;
 		uint64_t local_fallback_growth = 0;
+		uint64_t local_required = 0;
+		uint64_t local_reuse_slack = 0;
 		const bool texture = heap_texture ||
 		                     (allocation == ImageAllocation::Texture && category != MemoryTelemetry::Kind::Depth);
 		const uint32_t pressure_spill_types = texture ? TextureSpillTypes(*this) : 0;
@@ -637,22 +654,30 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 				std::scoped_lock lock(local_spill_mutex);
 				const auto plan = LocalTextureSpillTypes(*this, image_info);
 				local_fallback_types = plan.types;
+				local_reuse_types = plan.reuse_types;
 				local_fallback_headroom = plan.headroom;
 				local_fallback_growth = plan.growth;
-				if (plan.types != 0) {
-					spill_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+				local_required = plan.required;
+				local_reuse_slack = plan.reuse_slack;
+				const bool reuse = plan.types == 0;
+				if (!reuse || plan.reuse_types != 0) {
+					spill_info.flags = reuse ? VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT
+					                         : VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 					spill_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-					spill_info.memoryTypeBits = plan.types;
-					local_fallback_result =
+					spill_info.memoryTypeBits = reuse ? plan.reuse_types : plan.types;
+					const auto local_result =
 					    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
-					result = static_cast<vk::Result>(local_fallback_result);
+					(reuse ? local_reuse_result : local_fallback_result) = local_result;
+					result = static_cast<vk::Result>(local_result);
 					if (result == vk::Result::eSuccess) {
 						static std::atomic<uint32_t> local_reported {0};
 						if (local_reported.fetch_add(1, std::memory_order_relaxed) < 8) {
 							std::fprintf(stderr,
 							             "[kyty-image-alloc] local fallback succeeded type=%u bytes=%" PRIu64
-							             " headroom=%" PRIu64 " growth=%" PRIu64 "\n",
-							             info.memoryType, uint64_t {info.size}, plan.headroom, plan.growth);
+							             " headroom=%" PRIu64 " growth=%" PRIu64
+							             " mode=%s reuse_slack=%" PRIu64 "\n",
+							             info.memoryType, uint64_t {info.size}, plan.headroom, plan.growth,
+							             reuse ? "reuse" : "growth", plan.reuse_slack);
 						}
 					}
 				}
@@ -675,7 +700,8 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			    "pressure_spill=%d pressure_spill_types=0x%x main=%d main_retry=%d "
 			    "host_fallback=%d host_fallback_types=0x%x unrestricted_fallback=%d "
 			    "local_fallback=%d local_fallback_types=0x%x local_fallback_headroom=%" PRIu64
-			    " local_fallback_growth=%" PRIu64 " unattempted=%d\n",
+			    " local_fallback_growth=%" PRIu64 " local_reuse=%d local_reuse_types=0x%x "
+			    "local_required=%" PRIu64 " local_reuse_slack=%" PRIu64 " unattempted=%d\n",
 			    static_cast<int>(result), static_cast<unsigned>(allocation), create->extent.width,
 			    create->extent.height, create->extent.depth, static_cast<int>(create->format),
 			    static_cast<int>(create->imageType), static_cast<int>(create->tiling), create->usage,
@@ -683,7 +709,8 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			    static_cast<int>(pressure_spill_result), pressure_spill_types, static_cast<int>(main_result),
 			    static_cast<int>(main_retry_result), static_cast<int>(host_fallback_result), host_fallback_types,
 			    static_cast<int>(unrestricted_fallback_result), static_cast<int>(local_fallback_result),
-			    local_fallback_types, local_fallback_headroom, local_fallback_growth, static_cast<int>(VK_RESULT_MAX_ENUM));
+			    local_fallback_types, local_fallback_headroom, local_fallback_growth, static_cast<int>(local_reuse_result),
+			    local_reuse_types, local_required, local_reuse_slack, static_cast<int>(VK_RESULT_MAX_ENUM));
 			image.image = native_image;
 			LogMemoryBudget();
 			return false;
