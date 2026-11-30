@@ -37,10 +37,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <xxhash.h>
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -178,11 +180,20 @@ struct BinaryLookup {
 };
 
 struct LastBinaryLookup {
-	uint64_t     pipeline = 0;
-	BinaryLookup lookup;
+	std::filesystem::path path;
+	uint64_t              generation = 0;
+	BinaryLookup          lookup;
+	bool                  pending_known_miss = false;
 };
 
 thread_local LastBinaryLookup t_last_binary_lookup;
+
+struct BinaryCaptureStripe {
+	std::mutex                                          mutex;
+	std::unordered_map<std::filesystem::path, uint64_t> generations;
+};
+
+std::array<BinaryCaptureStripe, 256> g_binary_capture;
 
 std::string DriverCreationName() {
 	std::string text;
@@ -219,9 +230,9 @@ void LogDriverCompile(const char* kind, std::string_view file, std::string_view 
 	    std::chrono::duration<double, std::milli>(elapsed).count(), vk::to_string(result), saved ? 1 : 0));
 }
 
-void LogBinaryRefused(const char* kind, std::string_view file, uint64_t pipeline, const BinaryLookup& lookup) {
+void LogBinaryRefused(const char* kind, std::string_view file, const std::filesystem::path& path, const BinaryLookup& lookup) {
 	const auto& last = t_last_binary_lookup;
-	if (last.pipeline == pipeline && last.lookup.reason == lookup.reason && last.lookup.result == lookup.result) {
+	if (last.path == path && std::string_view(last.lookup.reason) == lookup.reason && last.lookup.result == lookup.result) {
 		return;
 	}
 	Log::WriteToConsoleAndLog(fmt::format("[kyty-pipeline-binary] refused kind={} {} words={} file={} reason={}\n", kind,
@@ -492,22 +503,31 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	}
 	const auto path = graphics.compute_pipeline_binary_directory /
 	                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash());
+	auto& stripe = g_binary_capture[std::filesystem::hash_value(path) % g_binary_capture.size()];
+	const std::lock_guard lock(stripe.mutex);
+	const auto published = stripe.generations.find(path);
+	const uint64_t generation = published == stripe.generations.end() ? 0 : published->second;
 	constexpr const char* kind = std::is_same_v<CreateInfo, vk::ComputePipelineCreateInfo> ? "compute" : "graphics";
 	const auto            name = path.filename().string();
-	const auto            hash = header.pipeline.Hash();
 	BinaryLookup          lookup {.reason = "skipped"};
-	if (cache_mode != ComputePipelineCacheMode::KnownMiss) {
+	auto& last = t_last_binary_lookup;
+	const bool same_lookup = last.path == path;
+	const bool retry_published = same_lookup && last.pending_known_miss && last.generation != generation;
+	if (cache_mode != ComputePipelineCacheMode::KnownMiss || retry_published) {
 		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup);
 		if (restored) {
+			last.pending_known_miss = false;
 			mode = "binary";
 			return restored;
 		}
 		if (std::string_view(lookup.reason) != "absent") {
-			LogBinaryRefused(kind, name, hash, lookup);
+			LogBinaryRefused(kind, name, path, lookup);
 		}
-		t_last_binary_lookup = {.pipeline = hash, .lookup = lookup};
-	} else if (t_last_binary_lookup.pipeline == hash) {
-		lookup = t_last_binary_lookup.lookup;
+		last = {.path = path, .generation = generation, .lookup = lookup,
+		        .pending_known_miss = cache_mode == ComputePipelineCacheMode::Lookup};
+	} else if (same_lookup) {
+		lookup = last.lookup;
+		last.pending_known_miss = false;
 	}
 	if (cache_mode == ComputePipelineCacheMode::Lookup) {
 		return std::nullopt;
@@ -555,6 +575,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		return std::nullopt;
 	}
 	const bool saved = SaveComputeBinary(device, path, header, pipeline);
+	if (saved) stripe.generations.insert_or_assign(path, generation + 1);
 	LogDriverCompile(kind, name, BinaryLookupText(lookup), cache, elapsed, result, saved);
 	const vk::ReleaseCapturedPipelineDataInfoKHR release {.pipeline = pipeline};
 	static_cast<void>(device.releaseCapturedPipelineDataKHR(&release, nullptr));
@@ -1711,6 +1732,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 		*driver_time = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed);
 	}
 #if defined(ANYPS5_KYTY)
+	if (lookup && result == vk::Result::eSuccess) t_last_binary_lookup.pending_known_miss = false;
 	if (log_ms && std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() >= *log_ms) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-gpl] compute-driver {:.6f} s 0x{:016x} module={} spirv_words={} mode={} result={} @{}\n",
