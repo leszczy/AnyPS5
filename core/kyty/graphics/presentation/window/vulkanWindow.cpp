@@ -472,17 +472,27 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		LOGF("Vulkan GPU markers: VK_AMD_buffer_marker %s\n", graphics.buffer_marker_enabled ? "true" : "false");
 	}
 	vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT report_feature {};
+	bool collect_driver_memory = true;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (const char* value = std::getenv("KYTY_DISABLE_DEVICE_MEMORY_REPORT"); value != nullptr && std::string_view(value) == "1") {
+		collect_driver_memory = false;
+	}
+#endif
 	if (HasExtension(available_extensions, VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME)) {
 		vk::PhysicalDeviceFeatures2 query {.pNext = &report_feature};
 		physical_device.getFeatures2(&query);
 		if (report_feature.deviceMemoryReport) {
 			add(VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME);
-			uint32_t local_heaps = 0;
-			const auto& memory = graphics.physical_device_memory_properties;
-			for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
-				if (memory.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) local_heaps |= 1u << i;
+			if (collect_driver_memory) {
+				uint32_t local_heaps = 0;
+				const auto& memory = graphics.physical_device_memory_properties;
+				for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+					if (memory.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) local_heaps |= 1u << i;
+				}
+				graphics.driver_memory_report = std::make_unique<DriverMemoryReport>(local_heaps);
+			} else {
+				LOGF("Vulkan device memory report callback disabled by KYTY_DISABLE_DEVICE_MEMORY_REPORT\n");
 			}
-			graphics.driver_memory_report = std::make_unique<DriverMemoryReport>(local_heaps);
 		}
 	}
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
@@ -961,10 +971,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	vk::DeviceDeviceMemoryReportCreateInfoEXT report {};
 	if (report_feature.deviceMemoryReport) {
 		auto& device_info = create.get<vk::DeviceCreateInfo>();
-		report.pfnUserCallback = &ReportMemory;
-		report.pUserData = graphics.driver_memory_report.get();
-		report.pNext = device_info.pNext;
-		report_feature.pNext = &report;
+		report_feature.pNext = const_cast<void*>(device_info.pNext);
+		if (graphics.driver_memory_report != nullptr) {
+			report.pfnUserCallback = &ReportMemory;
+			report.pUserData = graphics.driver_memory_report.get();
+			report.pNext = device_info.pNext;
+			report_feature.pNext = &report;
+		}
 		device_info.pNext = &report_feature;
 	}
 #if defined(ANYPS5_KYTY)
