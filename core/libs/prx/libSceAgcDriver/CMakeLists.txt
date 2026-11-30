@@ -201,6 +201,41 @@ if(BUILD_TESTING)
     endif()
 endif()
 if(NOT ANYPS5_KYTY_DLL)
+    if(WIN32)
+        set(precacheSources ${CMAKE_SOURCE_DIR}/tools/precache)
+        set(precacheToolsDir "$<1:${CMAKE_BINARY_DIR}/precache-tool>")
+        add_library(kyty_precache_xxhash SHARED EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/3rdparty/xxHash/xxhash.c)
+        target_link_options(kyty_precache_xxhash PRIVATE "-Wl,--export-all-symbols")
+        set_target_properties(kyty_precache_xxhash PROPERTIES PREFIX "" OUTPUT_NAME "xxhash"
+                RUNTIME_OUTPUT_DIRECTORY "${precacheToolsDir}")
+        add_executable(kyty_precache EXCLUDE_FROM_ALL
+                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp
+                KytyShim/src/Config.cpp KytyShim/src/NativeRt.cpp KytyShim/src/Log.cpp)
+        add_dependencies(kyty_precache agc_trace_revision libSceAgcDriver kyty_precache_xxhash)
+        target_include_directories(kyty_precache PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/generated)
+        target_include_directories(kyty_precache SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib
+                ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+        target_link_libraries(kyty_precache PRIVATE Kyty::gpu libkernel libc)
+        target_link_libraries(kyty_precache PRIVATE
+                "$<TARGET_GENEX_EVAL:kyty_precache,$<TARGET_PROPERTY:Kyty::gpu,INTERFACE_LINK_LIBRARIES>>"
+                "$<TARGET_LINKER_FILE:libSceAgcDriver>")
+        target_link_options(kyty_precache PRIVATE -municode)
+        set_target_properties(kyty_precache PROPERTIES CXX_EXTENSIONS OFF
+                ANYPS5_KYTY_HOST_RUNTIME "stdc++;gcc_s"
+                RUNTIME_OUTPUT_DIRECTORY "${precacheToolsDir}")
+        configure_windows_unwind(kyty_precache)
+        get_filename_component(precacheCompilerDir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        set(precacheRuntime "$<TARGET_FILE:libSceAgcDriver>" "$<TARGET_FILE:libkernel>" "$<TARGET_FILE:libc>")
+        foreach(dll libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll)
+            if(EXISTS "${precacheCompilerDir}/${dll}")
+                list(APPEND precacheRuntime "${precacheCompilerDir}/${dll}")
+            endif()
+        endforeach()
+        add_custom_command(TARGET kyty_precache POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" "-DDEST_DIR=$<TARGET_FILE_DIR:kyty_precache>"
+                -P "${CMAKE_SOURCE_DIR}/cmake/CopyRuntimeFiles.cmake" ${precacheRuntime}
+                VERBATIM)
+    endif()
     target_sources(libSceAgcDriver PRIVATE KytyShim/tools/ComputePipelineReplayDriver.cpp)
     target_include_directories(libSceAgcDriver SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
     add_executable(kyty_compute_pipeline_replay EXCLUDE_FROM_ALL KytyShim/tools/ComputePipelineReplay.cpp)

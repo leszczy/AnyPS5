@@ -42,6 +42,13 @@ bool CreateHeadlessVulkan(Context& graphics, const VulkanDeviceIdentity* identit
 	return CreateHeadlessVulkanChecked(graphics, identity, error, sizeof(Context));
 }
 
+bool CreatePrecacheVulkanChecked(GraphicContext& graphics, std::string& error, size_t context_bytes);
+
+template <typename Context>
+bool CreatePrecacheVulkan(Context& graphics, std::string& error) {
+	return CreatePrecacheVulkanChecked(graphics, error, sizeof(Context));
+}
+
 }
 
 #endif

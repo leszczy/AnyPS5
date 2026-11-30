@@ -34,8 +34,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -428,7 +430,8 @@ static VKAPI_ATTR void VKAPI_CALL ReportMemory(const vk::DeviceMemoryReportCallb
 
 static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
                                      std::vector<const char*> device_extensions,
-                                     const std::vector<const char*>& instance_extensions) {
+                                     const VulkanExtensions&  instance,
+                                     const char*              profile = nullptr) {
 	const auto physical_device = graphics.physical_device;
 	const auto queue_family    = graphics.queue_family;
 	EXIT_IF(physical_device == nullptr);
@@ -856,10 +859,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 
 	vk::PhysicalDeviceSwapchainMaintenance1FeaturesKHR presentation {};
 	const char* maintenance = nullptr;
-	if (HasExtension(instance_extensions, VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME) &&
+	if (HasExtension(instance.required_extensions, VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME) &&
 	    HasExtension(available_extensions, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
 		maintenance = VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
-	} else if (HasExtension(instance_extensions, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) &&
+	} else if (HasExtension(instance.required_extensions, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) &&
 	           HasExtension(available_extensions, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
 		maintenance = VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME;
 	}
@@ -997,6 +1000,20 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	LOGF("Vulkan compute pipeline binaries: %s\n", graphics.compute_pipeline_binaries ? "true" : "false");
 #endif
 	RequireVulkanSuccess(created, "vkCreateDevice");
+	if (KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && profile != nullptr) {
+		const auto& properties = graphics.physical_device_properties;
+		std::vector<std::string> queues;
+		for (uint32_t i = 0; i < queue_create_count; i++) {
+			const auto& queue = queue_create_infos[i];
+			queues.push_back(fmt::format("{}:{}", queue.queueFamilyIndex, queue.queueCount));
+		}
+		fmt::print(stderr,
+		           "[kyty-vulkan-device] profile={} gpu={:04x}:{:04x} driver={:08x} queues={} "
+		           "validation={} present_fences={} instance={} device={}\n",
+		           profile, properties.vendorID, properties.deviceID, properties.driverVersion,
+		           fmt::join(queues, ","), instance.enable_validation_layers, graphics.present_fences_enabled,
+		           fmt::join(instance.required_extensions, ","), fmt::join(device_extensions, ","));
+	}
 	if (mesh_lds_padding) {
 		graphics.fn_get_shader_info =
 		    reinterpret_cast<PFN_vkGetShaderInfoAMD>(device.getProcAddr("vkGetShaderInfoAMD"));
@@ -1086,6 +1103,8 @@ static void VulkanGetExtensions(VulkanExtensions& r) {
 			r.enable_validation_layers = false;
 		}
 	}
+	Vr::OpenXrAppendExtensions(r.required_extensions, r.available_extensions, false);
+	Dlss::AppendExtensions(r.required_extensions, r.available_extensions, false);
 }
 
 static std::vector<const char*> RequiredDeviceExtensions() {
@@ -1190,48 +1209,22 @@ static void VulkanCheckInstanceVersion() {
 	}
 }
 
-void WindowContext::CreateVulkan() {
-#if !defined(ANYPS5_KYTY)
-	EXIT_IF(window == nullptr);
-#endif
-	EXIT_IF(graphic_ctx.instance != nullptr);
-	EXIT_IF(graphic_ctx.physical_device != nullptr);
-	EXIT_IF(graphic_ctx.device != nullptr);
-	EXIT_IF(surface != nullptr);
+static constexpr vk::ApplicationInfo kVulkanApplicationInfo {.pApplicationName   = "Kyty",
+                                                              .applicationVersion = 1,
+                                                              .pEngineName        = "Kyty",
+                                                              .engineVersion      = 1,
+                                                              .apiVersion         = VULKAN_TARGET_API_VERSION};
 
-#if defined(ANYPS5_KYTY)
-	auto get_instance_proc_addr = host_get_instance_proc_addr;
-	if (get_instance_proc_addr == nullptr) {
-		EXIT("Could not load Vulkan\n");
-	}
+static bool VulkanPrecacheCompatRequested() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && defined(ANYPS5_KYTY)
+	const char* value = std::getenv("KYTY_VULKAN_PRECOOK_COMPAT");
+	return value != nullptr && std::string_view(value) == "1";
 #else
-	auto get_instance_proc_addr =
-	    reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
-	if (get_instance_proc_addr == nullptr) {
-		EXIT("Could not load Vulkan: %s\n", SDL_GetError());
-	}
+	return false;
 #endif
-	VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc_addr);
+}
 
-	Vr::OpenXrInit();
-	Dlss::Load();
-	Fsr::Load();
-
-	VulkanExtensions r;
-#if defined(ANYPS5_KYTY)
-	r.required_extensions = host_extensions;
-#endif
-	VulkanGetExtensions(r);
-	Vr::OpenXrAppendExtensions(r.required_extensions, r.available_extensions, false);
-	Dlss::AppendExtensions(r.required_extensions, r.available_extensions, false);
-	VulkanCheckInstanceVersion();
-
-	const vk::ApplicationInfo app_info {.pApplicationName   = "Kyty",
-	                                    .applicationVersion = 1,
-	                                    .pEngineName        = "Kyty",
-	                                    .engineVersion      = 1,
-	                                    .apiVersion         = VULKAN_TARGET_API_VERSION};
-
+static const char* VulkanCreatePresentationInstance(GraphicContext& graphics, VulkanExtensions& r) {
 	if (Config::SpirvDebugPrintfEnabled() && Config::GpuAssistedValidationEnabled()) {
 		EXIT("--spirv-debug-printf and --gpu-assisted-validation are mutually exclusive\n");
 	}
@@ -1273,27 +1266,69 @@ void WindowContext::CreateVulkan() {
 		LOGF("Vulkan instance: enabled %s\n", VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
 	}
 #endif
-	inst_info.pApplicationInfo        = &app_info;
+	inst_info.pApplicationInfo        = &kVulkanApplicationInfo;
 	inst_info.enabledExtensionCount   = static_cast<uint32_t>(r.required_extensions.size());
 	inst_info.ppEnabledExtensionNames = r.required_extensions.data();
 	inst_info.enabledLayerCount       = r.enable_validation_layers ? 1u : 0u;
 	inst_info.ppEnabledLayerNames     = &kValidationLayer;
 
-	const vk::Result result = vk::createInstance(&inst_info, nullptr, &graphic_ctx.instance);
+	const vk::Result result = vk::createInstance(&inst_info, nullptr, &graphics.instance);
 	switch (result) {
 		case vk::Result::eSuccess: break;
 		case vk::Result::eErrorIncompatibleDriver:
-			EXIT("Unable to find a compatible Vulkan Driver");
-		default: EXIT("Could not create a Vulkan instance (for unknown reasons)");
+			return "Unable to find a compatible Vulkan Driver";
+		default: return "Could not create a Vulkan instance (for unknown reasons)";
 	}
-	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.instance);
+	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphics.instance);
 
 	if (r.enable_validation_layers) {
 		dbg_create_info.pNext = nullptr;
-		if (graphic_ctx.instance.createDebugUtilsMessengerEXT(
-		        &dbg_create_info, nullptr, &graphic_ctx.debug_messenger) != vk::Result::eSuccess) {
-			EXIT("Could not create debug messenger");
+		if (graphics.instance.createDebugUtilsMessengerEXT(
+		        &dbg_create_info, nullptr, &graphics.debug_messenger) != vk::Result::eSuccess) {
+			graphics.instance.destroy(nullptr);
+			graphics.instance = nullptr;
+			return "Could not create debug messenger";
 		}
+	}
+	return nullptr;
+}
+
+void WindowContext::CreateVulkan() {
+#if !defined(ANYPS5_KYTY)
+	EXIT_IF(window == nullptr);
+#endif
+	EXIT_IF(graphic_ctx.instance != nullptr);
+	EXIT_IF(graphic_ctx.physical_device != nullptr);
+	EXIT_IF(graphic_ctx.device != nullptr);
+	EXIT_IF(surface != nullptr);
+
+#if defined(ANYPS5_KYTY)
+	auto get_instance_proc_addr = host_get_instance_proc_addr;
+	if (get_instance_proc_addr == nullptr) {
+		EXIT("Could not load Vulkan\n");
+	}
+#else
+	auto get_instance_proc_addr =
+	    reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+	if (get_instance_proc_addr == nullptr) {
+		EXIT("Could not load Vulkan: %s\n", SDL_GetError());
+	}
+#endif
+	VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc_addr);
+
+	const bool precache_compat = VulkanPrecacheCompatRequested();
+	Vr::OpenXrInit();
+	if (!precache_compat) Dlss::Load();
+	Fsr::Load();
+
+	VulkanExtensions r;
+#if defined(ANYPS5_KYTY)
+	r.required_extensions = host_extensions;
+#endif
+	if (!precache_compat) VulkanGetExtensions(r);
+	VulkanCheckInstanceVersion();
+	if (const char* error = VulkanCreatePresentationInstance(graphic_ctx, r)) {
+		EXIT("%s\n", error);
 	}
 
 #if !defined(ANYPS5_KYTY)
@@ -1324,7 +1359,8 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.supports_block_texel_view = block_texel_view_props.result == vk::Result::eSuccess;
 	LOGF("Block Texel View support: %s\n", graphic_ctx.supports_block_texel_view ? "Yes" : "No");
 
-	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions), r.required_extensions);
+	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions), r,
+	                                        precache_compat ? "runtime-precache-compat" : "runtime");
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
 	MemoryTelemetry::CountShaderModules();
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
@@ -1363,58 +1399,13 @@ VulkanDeviceIdentity GetVulkanDeviceIdentity(const GraphicContext& graphics) {
 	return identity;
 }
 
-bool CreateHeadlessVulkanChecked(GraphicContext& graphics, const VulkanDeviceIdentity* identity, std::string& error,
-                                 size_t context_bytes) {
-	if (context_bytes != sizeof(GraphicContext)) {
-		error = fmt::format("the caller was compiled with a GraphicContext of {} bytes and this library with {} bytes; "
-		                    "build both from the same sources",
-		                    context_bytes, sizeof(GraphicContext));
-		return false;
-	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS || KYTY_PLATFORM == KYTY_PLATFORM_LINUX
-	static const vk::detail::DynamicLoader loader;
-	if (!loader.success()) {
-		error = "Vulkan loader not found";
-		return false;
-	}
-	const auto get_instance_proc_addr = loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
-	if (get_instance_proc_addr == nullptr) {
-		error = "vkGetInstanceProcAddr not found";
-		return false;
-	}
-	VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc_addr);
-	VulkanCheckInstanceVersion();
-
-	const vk::ApplicationInfo app_info {.pApplicationName   = "Kyty",
-	                                    .applicationVersion = 1,
-	                                    .pEngineName        = "Kyty",
-	                                    .engineVersion      = 1,
-	                                    .apiVersion         = VULKAN_TARGET_API_VERSION};
-	const auto available = EnumerateVulkan<vk::ExtensionProperties>(
-	    "vkEnumerateInstanceExtensionProperties", [](uint32_t* count, vk::ExtensionProperties* values) {
-		    return vk::enumerateInstanceExtensionProperties(nullptr, count, values);
-	    });
-	std::vector<const char*> extensions;
-	for (const char* name: {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_win32_surface"}) {
-		if (HasExtension(available, name)) {
-			extensions.push_back(name);
-		}
-	}
-	vk::InstanceCreateInfo inst_info {};
-	inst_info.pApplicationInfo        = &app_info;
-	inst_info.enabledExtensionCount   = static_cast<uint32_t>(extensions.size());
-	inst_info.ppEnabledExtensionNames = extensions.data();
-	if (vk::createInstance(&inst_info, nullptr, &graphics.instance) != vk::Result::eSuccess) {
-		error = "vkCreateInstance failed";
-		return false;
-	}
-	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphics.instance);
-
+static void VulkanFindHeadlessDevice(GraphicContext& graphics, const VulkanDeviceIdentity* identity,
+                                     const std::vector<const char*>& required_extensions, std::string& error) {
 	const auto devices = EnumerateVulkan<vk::PhysicalDevice>(
 	    "vkEnumeratePhysicalDevices", [&](uint32_t* count, vk::PhysicalDevice* values) {
 		    return graphics.instance.enumeratePhysicalDevices(count, values);
 	    });
-	auto required_extensions = RequiredDeviceExtensions();
 	std::string missing_extension;
 	for (const auto& device: devices) {
 		vk::PhysicalDeviceProperties properties {};
@@ -1442,7 +1433,7 @@ bool CreateHeadlessVulkanChecked(GraphicContext& graphics, const VulkanDeviceIde
 	if (graphics.physical_device == nullptr) {
 		error = missing_extension.empty() ? "the emulator's GPU was not found"
 		                                  : "missing required Vulkan device extension " + missing_extension;
-		return false;
+		return;
 	}
 	if (identity != nullptr) {
 		graphics.queue_family = identity->queue_family;
@@ -1456,16 +1447,111 @@ bool CreateHeadlessVulkanChecked(GraphicContext& graphics, const VulkanDeviceIde
 			}
 		}
 	}
+}
+#endif
+
+static bool CreateHeadlessVulkanImpl(GraphicContext& graphics, const VulkanDeviceIdentity* identity,
+                                     std::string& error, size_t context_bytes, bool match_presentation,
+                                     const char* profile = nullptr) {
+	if (context_bytes != sizeof(GraphicContext)) {
+		error = fmt::format("the caller was compiled with a GraphicContext of {} bytes and this library with {} bytes; "
+		                    "build both from the same sources",
+		                    context_bytes, sizeof(GraphicContext));
+		return false;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS || KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+	static const vk::detail::DynamicLoader loader;
+	if (!loader.success()) {
+		error = "Vulkan loader not found";
+		return false;
+	}
+	const auto get_instance_proc_addr = loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+	if (get_instance_proc_addr == nullptr) {
+		error = "vkGetInstanceProcAddr not found";
+		return false;
+	}
+	VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc_addr);
+	VulkanCheckInstanceVersion();
+
+	const auto available = EnumerateVulkan<vk::ExtensionProperties>(
+	    "vkEnumerateInstanceExtensionProperties", [](uint32_t* count, vk::ExtensionProperties* values) {
+		    return vk::enumerateInstanceExtensionProperties(nullptr, count, values);
+	    });
+	VulkanExtensions instance;
+	for (const char* name: {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_win32_surface"}) {
+		if (HasExtension(available, name)) {
+			instance.required_extensions.push_back(name);
+		}
+	}
+
+	auto required_extensions = RequiredDeviceExtensions();
+	if (match_presentation) {
+		if (instance.required_extensions.size() != 2) {
+			error = "the Vulkan loader offers no Win32 window surface extension";
+			return false;
+		}
+		Dlss::Load();
+		VulkanGetExtensions(instance);
+		if (const char* instance_error = VulkanCreatePresentationInstance(graphics, instance)) {
+			error = instance_error;
+			return false;
+		}
+		std::string rejected_devices;
+		VulkanFindPhysicalDevice(graphics.instance, nullptr, required_extensions, graphics.physical_device,
+		                         graphics.queue_family, rejected_devices);
+		if (graphics.physical_device == nullptr) {
+			error = "Could not find suitable device:" + rejected_devices;
+		}
+	} else {
+		const vk::InstanceCreateInfo inst_info {
+		    .pApplicationInfo        = &kVulkanApplicationInfo,
+		    .enabledExtensionCount   = static_cast<uint32_t>(instance.required_extensions.size()),
+		    .ppEnabledExtensionNames = instance.required_extensions.data(),
+		};
+		if (vk::createInstance(&inst_info, nullptr, &graphics.instance) != vk::Result::eSuccess) {
+			error = "vkCreateInstance failed";
+			return false;
+		}
+		VULKAN_HPP_DEFAULT_DISPATCHER.init(graphics.instance);
+		VulkanFindHeadlessDevice(graphics, identity, required_extensions, error);
+	}
+	if (graphics.physical_device == nullptr) {
+		if (graphics.debug_messenger) {
+			graphics.instance.destroyDebugUtilsMessengerEXT(graphics.debug_messenger, nullptr);
+		}
+		graphics.debug_messenger = nullptr;
+		graphics.instance.destroy(nullptr);
+		graphics.instance = nullptr;
+		return false;
+	}
+
 	graphics.physical_device.getMemoryProperties(&graphics.physical_device_memory_properties);
-	graphics.device = VulkanCreateDevice(graphics, std::move(required_extensions), extensions);
+	graphics.device = VulkanCreateDevice(graphics, std::move(required_extensions), instance, profile);
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphics.device);
 	MemoryTelemetry::CountShaderModules();
 	return true;
 #else
 	(void)graphics;
 	(void)identity;
+	(void)match_presentation;
+	(void)profile;
 	error = "not supported on this platform";
 	return false;
+#endif
+}
+
+bool CreateHeadlessVulkanChecked(GraphicContext& graphics, const VulkanDeviceIdentity* identity, std::string& error,
+                                 size_t context_bytes) {
+	return CreateHeadlessVulkanImpl(graphics, identity, error, context_bytes, false);
+}
+
+bool CreatePrecacheVulkanChecked(GraphicContext& graphics, std::string& error, size_t context_bytes) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && defined(ANYPS5_KYTY)
+	const bool precache_compat = VulkanPrecacheCompatRequested();
+	return CreateHeadlessVulkanImpl(graphics, nullptr, error, context_bytes, !precache_compat,
+	                               precache_compat ? "precache-compat" : "precache");
+#else
+	return CreateHeadlessVulkanChecked(graphics, nullptr, error, context_bytes);
 #endif
 }
 

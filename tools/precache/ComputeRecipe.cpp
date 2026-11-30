@@ -2,6 +2,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 
 #include <xxhash.h>
@@ -41,6 +42,7 @@ int PrepareComputeRecipe(const char* signatures) {
 	if (std::fread(code.data(), sizeof(uint32_t), code.size(), stdin) != code.size() ||
 	    std::fgetc(stdin) != EOF || XXH3_64bits(code.data(), code.size() * sizeof(uint32_t)) != input.hash) return 64;
 
+	IR::SetComputeIndirectFloors(256, 8);
 	ShaderComputeInputInfo info {};
 	std::ranges::copy(input.threads, info.threads_num);
 	info.wave_size = Pm4::ComputeWaveSize(input.modifier);

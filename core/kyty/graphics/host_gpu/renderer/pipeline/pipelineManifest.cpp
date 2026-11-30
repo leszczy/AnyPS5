@@ -1017,6 +1017,8 @@ void PipelineCache::StartManifestWorkers() {
 	auto&      state   = *m_manifest;
 	const auto workers = ManifestWorkerCount();
 	const bool waits   = Config::StartupWaitSeconds() != 0 && HasStartupPipelineData();
+	const auto driver_workers = std::max<size_t>(m_large_manifest_workers, 1);
+	const bool prefer_translation = m_large_manifest_workers > 0 && m_manifest_workers > driver_workers;
 	{
 		std::scoped_lock lock(state.mutex);
 		state.compile_queue.SetWorkers(static_cast<uint32_t>(workers));
@@ -1035,9 +1037,13 @@ void PipelineCache::StartManifestWorkers() {
 			state.FinishStartup(state.unsupported != 0 || state.unreadable != 0 ? "partial" : "ready");
 		}
 	}
+	if (prefer_translation) {
+		ManifestLog("Pipeline manifest: {} spare workers prefer ready module translations", workers - driver_workers);
+	}
 	for (size_t i = 0; i < workers; i++) {
-		state.threads.emplace_back([this, i](const std::stop_token& stop) {
-			ManifestWorker(stop, i < std::max<size_t>(m_large_manifest_workers, 1));
+		state.threads.emplace_back([this, i, driver_workers, prefer_translation](const std::stop_token& stop) {
+			const bool allow_large = i < driver_workers;
+			ManifestWorker(stop, allow_large, prefer_translation && !allow_large);
 		});
 	}
 }
@@ -3596,7 +3602,7 @@ bool PipelineCache::WaitForStartupManifest(std::chrono::milliseconds timeout, ui
 	return state.guest_released;
 }
 
-void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large) {
+void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large, bool prefer_translation) {
 	KYTY_PROFILER_THREAD("Thread_PipelineManifest");
 	Common::Thread::LowerCurrentPriority();
 	t_manifest_worker = true;
@@ -3637,7 +3643,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				    translate   = false;
 				    compile_job = state.NextCompile();
 				    if (compile_job) return true;
-				    if (state.admission.Playing() && state.driver_waiting != 0) {
+				    if (prefer_translation || (state.admission.Playing() && state.driver_waiting != 0)) {
 					    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
 					                                    prefer_large);
 					    translate  = module_job != state.module_jobs.end();
@@ -4313,7 +4319,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	                                               .count());
 }
 
-PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog() const {
+PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog(bool detailed) const {
 	ManifestBacklog backlog;
 	if (m_manifest == nullptr) {
 		return backlog;
@@ -4333,9 +4339,20 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog() const {
 	}
 	backlog.modules_done     = state.built + state.found + state.failed + state.generic_refused;
 	backlog.modules_total    = state.warm_modules.size();
+	if (detailed) {
+		for (size_t i = 0; i < state.warm_modules.size(); ++i) {
+			if (state.warm_modules[i].stage != ShaderType::Compute) continue;
+			++backlog.compute_total;
+			backlog.compute_done += state.modules[i] != nullptr || state.module_failed[i] != 0 ||
+			                        state.module_refused[i] != 0;
+		}
+		backlog.pipelines_total = state.warm_pipelines.size() + state.restored_graphics + state.compute +
+		                          state.compute_cached + state.compute_failed + state.large_compute.size();
+	}
 	backlog.failures         = state.failed + state.pipelines_failed + state.compute_failed +
 	                           state.dropped.load(std::memory_order_relaxed);
 	backlog.pipelines_done   = state.pipelines + state.pipelines_known + state.pipelines_failed + state.pipelines_skipped;
+	if (detailed) backlog.pipelines_done += state.compute + state.compute_cached + state.compute_failed;
 	backlog.threads          = static_cast<uint32_t>(state.threads.size());
 	backlog.module_seconds   = state.module_time.Get();
 	backlog.pipeline_seconds = state.pipeline_time.Get();

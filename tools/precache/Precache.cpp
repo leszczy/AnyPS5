@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/KytyShim/src/Runtime.hpp"
 
+#include "common/hostStats.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
@@ -9,17 +10,23 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/presentation/precompileNotice.h"
 #include "graphics/presentation/window.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <span>
 #include <stop_token>
 #include <vector>
 
-#include <unistd.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #include <chrono>
 #include <condition_variable>
@@ -40,7 +47,27 @@ unsigned g_jobs_active = 0;
 unsigned g_jobs_peak = 0;
 unsigned g_jobs_limit = 4;
 uint64_t g_finished_pipelines = 0;
-const char* g_four_job_marker = nullptr;
+std::filesystem::path g_four_job_marker;
+
+std::filesystem::path Utf8Path(const char* path) {
+	return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(path)));
+}
+
+std::filesystem::path MarkerPath(const char* name) {
+#ifdef _WIN32
+	const auto wide = std::filesystem::path(name).wstring();
+	const auto* value = _wgetenv(wide.c_str());
+	return value == nullptr ? std::filesystem::path {} : std::filesystem::path(value);
+#else
+	const auto* value = std::getenv(name);
+	return value == nullptr ? std::filesystem::path {} : Utf8Path(value);
+#endif
+}
+
+bool MarkerExists(const std::filesystem::path& marker) {
+	std::error_code error;
+	return !marker.empty() && std::filesystem::exists(marker, error);
+}
 
 struct DriverComputeTiming {
 	uint64_t calls = 0;
@@ -72,8 +99,13 @@ DriverComputeTiming g_create_time;
 
 unsigned DriverComputeLimit() {
 	const auto fallback = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
+#ifdef _WIN32
+	constexpr int maximum = 12;
+#else
+	constexpr int maximum = 6;
+#endif
 	const auto* value = std::getenv("KYTY_PRECACHE_DRIVER_JOBS");
-	return value == nullptr ? fallback : static_cast<unsigned>(std::clamp(std::atoi(value), 1, 6));
+	return value == nullptr ? fallback : static_cast<unsigned>(std::clamp(std::atoi(value), 1, maximum));
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
@@ -83,7 +115,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelin
 	{
 		std::unique_lock lock(g_jobs_mutex);
 		g_jobs_available.wait(lock, [] {
-			if (g_four_job_marker && g_jobs_limit > 4 && access(g_four_job_marker, F_OK) == 0) g_jobs_limit = 4;
+			if (g_jobs_limit > 4 && MarkerExists(g_four_job_marker)) g_jobs_limit = 4;
 			return g_jobs_active < g_jobs_limit;
 		});
 		++g_jobs_active;
@@ -133,12 +165,6 @@ bool SystemContentParamSfoGetString(const char* name, char* value, size_t value_
 }
 }
 
-unsigned int std::thread::hardware_concurrency() noexcept {
-	const char* value = std::getenv("KYTY_PRECACHE_CPUS");
-	const int   cpus  = value != nullptr ? std::atoi(value) : 6;
-	return static_cast<unsigned>(std::clamp(cpus, 1, 16));
-}
-
 extern "C" void GuestThreadStackMappings_nid_no_patch(std::uintptr_t, std::uintptr_t, void (*)(void*, std::uintptr_t, std::uintptr_t),
                                                       void*) {}
 extern "C" void GuestDeliveryHold_nid_no_patch() {}
@@ -167,10 +193,14 @@ void ShowPrecompileNotice(const PrecompileNotice&) {}
 void HidePrecompileNotice() {}
 void ShowManifestProgress(const ManifestProgress&) {}
 void HideManifestProgress() {}
+bool ManifestProgressVisible() noexcept { return false; }
 
 struct PipelineCacheTestAccess {
-	static PipelineCache::ManifestBacklog Backlog(const PipelineCache& cache) { return cache.GetManifestBacklog(); }
-	static void Progress(PipelineCache& cache) { cache.ManifestProgress(true); }
+	static PipelineCache::ManifestBacklog Backlog(const PipelineCache& cache) { return cache.GetManifestBacklog(true); }
+	static void FinalProgress(PipelineCache& cache, bool publish_driver_cache) {
+		cache.ManifestProgress(true);
+		if (publish_driver_cache) cache.CheckpointDriverCache();
+	}
 };
 }
 
@@ -180,16 +210,47 @@ using namespace Libs::Graphics;
 struct NoImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override { return false; }
 };
+
+unsigned PositiveSetting(const char* value, unsigned fallback, unsigned maximum) {
+	if (value == nullptr || *value == '\0') return fallback;
+	const std::string_view text(value);
+	unsigned parsed = 0;
+	const auto result = std::from_chars(text.data(), text.data() + text.size(), parsed);
+	return result.ec == std::errc {} && result.ptr == text.data() + text.size() && parsed != 0 && parsed <= maximum ? parsed : 0;
+}
+
+unsigned WorkerCount() {
+	if (const auto* value = std::getenv("KYTY_PRECACHE_CPUS")) {
+		return std::max(1u, PositiveSetting(value, 6, 64) / 2);
+	}
+	return 3;
+}
+
+template <typename Backlog>
+void ReportProgress(unsigned second, const Backlog& backlog, const Common::HostStats& stats) {
+	const auto row = fmt::format(
+	    "precook-progress {{\"seconds\":{},\"compute\":[{},{}],\"graphics\":[{},{}],\"pipelines\":[{},{}],"
+	    "\"running\":{},\"workers\":{},\"scanning\":{},\"memory_paused\":{},\"failures\":{},"
+	    "\"system_cores\":{},\"system_cpu\":{:.1f},\"process_cpu\":{:.1f},\"ram_total\":{},\"ram_free\":{},\"process_ram\":{}}}\n",
+	    second, backlog.compute_done, backlog.compute_total,
+	    backlog.modules_done - std::min(backlog.modules_done, backlog.compute_done),
+	    backlog.modules_total - backlog.compute_total, backlog.pipelines_done, backlog.pipelines_total,
+	    backlog.running, backlog.threads, backlog.scanning, backlog.memory_paused, backlog.failures,
+	    stats.logical_cores, stats.system_cpu_percent.value_or(0), stats.process_cpu_percent.value_or(0),
+	    stats.system_memory_total.value_or(0), stats.system_free.value_or(0), stats.process_memory.value_or(0));
+	std::fputs(row.c_str(), stderr);
+}
+
 int InventoryShaders(const char* assets, const char* destination, std::span<char*> input_images) {
 	std::error_code error;
-	const auto root = std::filesystem::canonical(assets, error);
+	const auto root = std::filesystem::canonical(Utf8Path(assets), error);
 	if (error || !std::filesystem::is_directory(root, error)) {
 		std::fprintf(stderr, "kyty_precache: inventory requires a readable assets directory\n");
 		return 66;
 	}
 	std::vector<std::filesystem::path> images;
 	for (const auto* image: input_images) {
-		auto path = std::filesystem::canonical(image, error);
+		auto path = std::filesystem::canonical(Utf8Path(image), error);
 		if (error || !std::filesystem::is_regular_file(path, error)) {
 			std::fprintf(stderr, "kyty_precache: inventory image must be a readable file\n");
 			return 66;
@@ -199,7 +260,7 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 			images.push_back(std::move(path));
 		}
 	}
-	const auto output = std::filesystem::weakly_canonical(destination, error);
+	const auto output = std::filesystem::weakly_canonical(Utf8Path(destination), error);
 	if (error || std::mismatch(root.begin(), root.end(), output.begin(), output.end()).first == root.end() ||
 	    !std::filesystem::create_directory(output, error)) {
 		std::fprintf(stderr, "kyty_precache: inventory requires a new output directory outside the assets directory\n");
@@ -233,13 +294,16 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 
 int PrepareComputeRecipe(const char* signatures);
 
-int main(int argc, char** argv) {
+int PrecacheMain(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "--inventory") == 0) {
 		if (argc >= 4) return InventoryShaders(argv[2], argv[3], {argv + 4, static_cast<size_t>(argc - 4)});
 		std::fprintf(stderr, "usage: kyty_precache --inventory <assets-directory> <new-output-directory> [image ...]\n");
 		return 64;
 	}
 	if ((argc == 2 || argc == 3) && std::strcmp(argv[1], "--prepare-compute") == 0) {
+#ifdef _WIN32
+		_setmode(_fileno(stdin), _O_BINARY);
+#endif
 		return PrepareComputeRecipe(argc == 3 ? argv[2] : nullptr);
 	}
 	const char* excluded_device = nullptr;
@@ -253,18 +317,29 @@ int main(int argc, char** argv) {
 	}
 	g_title   = argv[2];
 	g_version = argv[3];
-	const int limit = argc > 4 ? std::atoi(argv[4]) : 3600;
-	if (chdir(argv[1]) != 0) {
-		std::perror(argv[1]);
+	const auto limit = PositiveSetting(argc > 4 ? argv[4] : nullptr, 3600, std::numeric_limits<int>::max());
+	if (limit == 0) {
+		std::fputs("kyty_precache: time limit must be a positive number of seconds\n", stderr);
+		return 64;
+	}
+	std::error_code directory_error;
+	std::filesystem::current_path(Utf8Path(argv[1]), directory_error);
+	if (directory_error) {
+		std::fprintf(stderr, "kyty_precache: cannot enter %s (%s)\n", argv[1], directory_error.message().c_str());
 		return 2;
 	}
 	Common::InitializeThreads();
 	KytyShim::StartRuntime();
 	GraphicContext graphics;
 	std::string    error;
-	if (!CreateHeadlessVulkan(graphics, nullptr, error)) {
+	if (!CreatePrecacheVulkan(graphics, error)) {
 		std::fprintf(stderr, "kyty_precache: %s\n", error.c_str());
 		return 3;
+	}
+	const char* rebuild_vulkan = std::getenv("KYTY_PRECACHE_REBUILD_VULKAN");
+	if (rebuild_vulkan != nullptr && std::string_view(rebuild_vulkan) == "1") {
+		graphics.pipeline_cache_lookup_enabled = false;
+		std::fputs("kyty_precache: populating the explicit Vulkan cache through pipeline creation\n", stderr);
 	}
 	if (excluded_device) {
 		const auto& device = graphics.GetPhysicalDeviceProperties();
@@ -277,51 +352,82 @@ int main(int argc, char** argv) {
 	}
 	KytyShim::ReportNativeRayTracing(graphics);
 	g_jobs_limit = DriverComputeLimit();
-	g_four_job_marker = std::getenv("KYTY_PRECACHE_FOUR_JOB_MARKER");
+	const auto workers = WorkerCount();
+	const auto stop_marker = MarkerPath("KYTY_PRECACHE_STOP_MARKER");
+	g_four_job_marker = MarkerPath("KYTY_PRECACHE_FOUR_JOB_MARKER");
 	g_create_compute_pipelines = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = CreateComputePipelines;
 	std::fprintf(stderr, "kyty_precache: GPU %s, store %s\n", graphics.physical_device_properties.deviceName.data(),
 	             ShaderStorePath().string().c_str());
 	std::fprintf(stderr, "kyty_precache: manifest workers=%u compute driver limit=%u\n",
-	             std::max(1u, std::thread::hardware_concurrency() / 2), g_jobs_limit);
+	             workers, g_jobs_limit);
+	ShaderRecompiler::IR::SetComputeIndirectFloors(256, 8);
 	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
 	NoImageHeap heap;
 	bool completed = false;
+	bool stopped = false;
 	const auto  start = std::chrono::steady_clock::now();
 	{
 		MasterSemaphore timeline(graphics);
 		DescriptorHeap descriptors(graphics, timeline);
-		PipelineCache cache(graphics, &heap, ShaderStorePath(), argc != 6, g_jobs_limit);
+		PipelineCache cache(graphics, &heap, ShaderStorePath(), argc != 6, g_jobs_limit, workers);
 		std::fprintf(stderr, "kyty_precache: WarmUp done after %.1f s\n",
 		             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+		Common::HostStatsSampler stats;
 		uint32_t idle = 0;
-		for (int second = 0; second < limit; second++) {
+		for (unsigned second = 0; second < limit;) {
 			std::this_thread::sleep_for(std::chrono::seconds(1));
+			const auto elapsed = std::chrono::steady_clock::now() - start;
+			const auto previous = second;
+			second = static_cast<unsigned>(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count());
 			const auto backlog = PipelineCacheTestAccess::Backlog(cache);
-			const bool empty   = backlog.modules == 0 && backlog.pipelines == 0 && backlog.running == 0 && !backlog.scanning;
-			if (second % 5 == 0 || empty) {
+			const bool empty = backlog.modules == 0 && backlog.pipelines == 0 && backlog.running == 0 && !backlog.scanning;
+			ReportProgress(second, backlog, stats.Sample());
+			if (previous == 0 || previous / 5 < second / 5 || empty) {
 				std::fprintf(stderr,
-				             "kyty_precache: %d s, modules en file %u (dont calculs %u), pipelines en file %u, en cours %u, scan %d, "
+				             "kyty_precache: %u s, modules en file %u (dont calculs %u), pipelines en file %u, en cours %u, scan %d, "
 				             "modules faits %llu, pipelines faits %llu\n",
 				             second, backlog.modules, backlog.compute_modules, backlog.pipelines, backlog.running,
 				             backlog.scanning ? 1 : 0, static_cast<unsigned long long>(backlog.modules_done),
 				             static_cast<unsigned long long>(backlog.pipelines_done));
 			}
+			if (MarkerExists(stop_marker)) {
+				stopped = true;
+				break;
+			}
 			idle = empty ? idle + 1 : 0;
 			if (idle >= 3) {
-				completed = backlog.modules_total != 0 && backlog.modules_done == backlog.modules_total && backlog.failures == 0;
+				completed = backlog.modules_total != 0 && cache.WaitForManifestCompletion(std::chrono::milliseconds(0));
 				break;
 			}
 		}
-		PipelineCacheTestAccess::Progress(cache);
-		cache.Save();
-		std::fprintf(stderr, "kyty_precache: saved after %.1f s\n",
-		             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+		if (!completed) cache.StopManifestAdmission();
+		PipelineCacheTestAccess::FinalProgress(cache, completed && argc != 6);
+		std::fputs("kyty_precache: draining and saving\n", stderr);
 	}
+	std::fprintf(stderr, "kyty_precache: shutdown after %.1f s\n",
+	             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 	g_lookup_time.Report("lookup");
 	g_create_time.Report("create");
 	std::fprintf(stderr, "kyty_precache: compute_driver_peak=%u\n", g_jobs_peak);
 	std::fprintf(stderr, "kyty_precache: done\n");
 	std::fflush(stderr);
-	std::_Exit(completed ? 0 : 124);
+	std::_Exit(completed ? 0 : stopped ? 130 : 124);
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+	std::vector<std::string> values;
+	std::vector<char*> arguments;
+	values.reserve(argc);
+	arguments.reserve(argc);
+	for (int i = 0; i < argc; ++i) {
+		const auto value = std::filesystem::path(argv[i]).u8string();
+		values.emplace_back(value.begin(), value.end());
+	}
+	for (auto& value: values) arguments.push_back(value.data());
+	return PrecacheMain(argc, arguments.data());
+}
+#else
+int main(int argc, char** argv) { return PrecacheMain(argc, argv); }
+#endif
