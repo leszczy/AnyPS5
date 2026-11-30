@@ -80,5 +80,57 @@ class PrecacheSelectionTest(unittest.TestCase):
             self.assertEqual(selection.read_text(), f'{texture_free}\n')
 
 
+    def test_recovers_only_new_recipes_and_requires_matching_native_save(self):
+        recover = PRECACHE.with_name('recover_observed_recipes.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline, observed, output = (root / name for name in ('baseline', 'observed', 'recovered'))
+            baseline.mkdir()
+            observed.mkdir()
+            stem = 'fixture_1.00'
+            manifest, use, code = (stem + suffix for suffix in ('.kpm', '.use', '.code'))
+            header = '# kyty pipeline manifest v1\n'
+            original = 'M 000000000001 cs code=0000000000000001\n'
+            addition = 'M 000000000002 cs code=0000000000000002\n'
+            (baseline / manifest).write_text(header + original)
+            (observed / manifest).write_text(header + original + addition)
+            usage = '# kyty shader use order v1\nS\n'
+            (baseline / use).write_text(usage + '0000000000000001\n')
+            (observed / use).write_text(usage + '0000000000000001\n0000000000000002\n')
+            guest_code = b'KTYCODE1' + b''.join(struct.pack('<QII', digest, 1, 1) + b'x' for digest in (1, 2))
+            (observed / code).write_bytes(guest_code)
+            (observed / (stem + '.shaders')).write_bytes(b'compiled artifact')
+            log = root / 'stderr.log'
+            native_save = ' (2 modules, 0 pipelines, 1 KB; 1 modules and 0 pipelines new in this session; ...)\n'
+            log.write_text('Pipeline manifest: wrote _PipelineCache\\wrong_title.kpm' + native_save)
+            command = [sys.executable, str(recover), '--baseline', str(baseline), '--observed', str(observed),
+                       '--log', str(log), '--output', str(output), '--use', 'observed', '--stem', stem]
+            failed = subprocess.run(command, capture_output=True, text=True)
+            self.assertIn('no matching complete native save', failed.stderr)
+            self.assertFalse(output.exists())
+
+            log.write_text('Pipeline manifest: wrote _PipelineCache\\' + manifest + native_save)
+            subprocess.run(command, check=True, capture_output=True, text=True)
+            cache = output / '_PipelineCache'
+            self.assertEqual(set(path.name for path in cache.iterdir()), {manifest, use, code})
+            self.assertEqual((cache / manifest).read_text(), header + original + addition)
+            self.assertEqual((cache / code).read_bytes(), guest_code)
+            self.assertEqual((cache / use).read_text(), (observed / use).read_text())
+            receipt = json.loads((output / 'receipt.json').read_text())
+            self.assertEqual(receipt['observed_new'], {'modules': 1, 'graphics_pipelines': 0, 'modules_by_stage': {'cs': 1}})
+
+    def test_observed_recipe_recovery_rejects_unsafe_stems(self):
+        recover = PRECACHE.with_name('recover_observed_recipes.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            command = [sys.executable, str(recover), '--baseline', tmp, '--observed', tmp, '--log', tmp,
+                       '--output', str(Path(tmp) / 'new'), '--stem']
+            for stem in ('../outside', 'drive:stream', 'dir\\stem', 'CON', 'name.'):
+                with self.subTest(stem=stem):
+                    failed = subprocess.run([*command, stem], capture_output=True, text=True)
+                    self.assertEqual(failed.returncode, 2)
+                    self.assertIn('single safe cache stem', failed.stderr)
+            self.assertFalse((Path(tmp) / 'new').exists())
+
+
 if __name__ == '__main__':
     unittest.main()
