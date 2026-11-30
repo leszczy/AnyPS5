@@ -322,15 +322,6 @@ Pass `--graphics-bundle ASSET` to also write `graphics-passes.json` from a suppo
 
 The headless driver tool limits simultaneous Vulkan compute requests with `precache driver --jobs N`. It accepts one to six driver slots and reserves two extra manifest workers for smaller jobs. The `compute_lookup` and `compute_create` timing rows show accumulated time waiting for a driver slot and time inside Vulkan. The `compute_driver_peak` line reports peak simultaneous Vulkan compute calls. Create calls can reuse driver-internal data.
 
-On Windows, build the standalone tool from a Release build configured with the combined Kyty backend (`ANYPS5_KYTY_DLL=OFF`). Put the matching `.code` and `.shared.kpm` or `.kpm` files in the runtime's `_PipelineCache` directory, then open the preparation window:
-
-```powershell
-cmake --build build-windows --target kyty_precache
-python tools/precache/precook_gui.py --work 'C:\path\to\runtime'
-```
-
-Click **Prepare shaders** to start. The window defaults to six manifest workers and four concurrent compute pipeline calls. Use **Stop and save** to finish work already in flight and save the partial shader and Vulkan caches. Start the title from the same runtime directory with the same GPU and shader-affecting settings to reuse the results.
-
 Set `KYTY_COMPUTE_DISPATCH_ORIGINS=1` during a compile audit to associate a queued or synchronous compute pipeline request with a command packet. The diagnostic records a matching native emitter return address when the title used an AGC dispatch export. An address of zero means the emitter was unobserved. The trace is logged once per pipeline variant. Caller addresses are available with the combined backend.
 
 ```sh
