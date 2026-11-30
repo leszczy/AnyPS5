@@ -2020,7 +2020,6 @@ bool GuestGpu::WaitForIdleUntil(std::chrono::steady_clock::time_point deadline) 
 		WaitForExecution(target);
 		return true;
 	}
-	// ProgressCounter uses an atomic wait, which has no timed form.
 	while (m_executed.Load() < target) {
 		const auto now = Clock::now();
 		if (now >= deadline) return false;

@@ -121,7 +121,6 @@ bool RenderContext::ShutdownGpu(bool closing_process) {
 			if (!faults.try_lock_until(deadline)) return defer("guest page faults");
 			m_faults_closed.store(true, std::memory_order_release);
 		}
-		// A fault that entered before the barrier can have posted a readback without waiting for it.
 		if (!drain_completions()) return defer("GPU completions from the final page faults");
 		m_pipeline_cache.StopCompileWorkers();
 	}
