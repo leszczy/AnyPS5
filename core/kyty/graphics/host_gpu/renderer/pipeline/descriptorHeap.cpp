@@ -311,7 +311,17 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	const auto sampled = std::ranges::find(needs, vk::DescriptorType::eSampledImage, &vk::DescriptorPoolSize::type);
 	if (sampled != needs.end() && sampled->descriptorCount >= ExactTransientSampledImages) {
 		(void)ReclaimCompletedOneShotPools();
-		const auto exact = TryAllocateOneShot(layout, needs, nullptr);
+		auto exact = TryAllocateOneShot(layout, needs, nullptr);
+		if (DescriptorMemoryPressure(exact.result)) {
+			const auto reclaimed = ReclaimCompletedPools();
+			if (reclaimed != 0) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[kyty-descriptors] exact transient allocation returned {} for {} sampled images. "
+				    "Retrying after reclaiming {} descriptor pools\n",
+				    vk::to_string(exact.result), sampled->descriptorCount, reclaimed));
+				exact = TryAllocateOneShot(layout, needs, nullptr);
+			}
+		}
 		if (exact.result == vk::Result::eSuccess) return exact.set;
 		if (!DescriptorMemoryPressure(exact.result) && !DescriptorPoolFull(exact.result)) {
 			EXIT("exact transient descriptor %s failed: %s (%u sampled images)\n",

@@ -11,6 +11,7 @@ namespace Libs::Graphics {
 
 struct DescriptorPoolOversizeTestAccess {
 	static size_t OneShots(const DescriptorHeap& heap) { return heap.m_one_shot_pools.size(); }
+	static uint64_t LastOneShotTick(const DescriptorHeap& heap) { return heap.m_one_shot_pools.back().second; }
 };
 
 }
@@ -21,19 +22,23 @@ using namespace Libs::Graphics;
 
 struct FailExactAllocation {
 	inline static PFN_vkAllocateDescriptorSets original = nullptr;
-	inline static bool failed = false;
+	inline static uint32_t calls = 0;
+	inline static VkSemaphoreSignalInfo signal {};
+	inline static VkResult signal_result = VK_SUCCESS;
 
-	FailExactAllocation() {
+	explicit FailExactAllocation(vk::Semaphore semaphore = {}, uint64_t tick = 0) {
 		original = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateDescriptorSets;
-		failed = false;
+		calls = 0;
+		signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, static_cast<VkSemaphore>(semaphore), tick};
+		signal_result = VK_SUCCESS;
 		VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateDescriptorSets = Allocate;
 	}
 	~FailExactAllocation() { VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateDescriptorSets = original; }
 
 	static VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice device, const VkDescriptorSetAllocateInfo* info,
 	                                               VkDescriptorSet* sets) {
-		if (!failed) {
-			failed = true;
+		if (++calls == 1) {
+			if (signal.semaphore) signal_result = VULKAN_HPP_DEFAULT_DISPATCHER.vkSignalSemaphore(device, &signal);
 			return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 		}
 		return original(device, info, sets);
@@ -114,7 +119,7 @@ int main() {
 		const auto pool_count = MemoryTelemetry::live_objects<vk::DescriptorPool>.load();
 		{
 			const FailExactAllocation inject_failure;
-			if (!heap.Commit(layout) || !FailExactAllocation::failed ||
+			if (!heap.Commit(layout) || FailExactAllocation::calls != 2 ||
 			    DescriptorPoolOversizeTestAccess::OneShots(heap) != 1 ||
 			    MemoryTelemetry::live_objects<vk::DescriptorPool>.load() != pool_count + 1) {
 				std::fprintf(stderr,
@@ -126,6 +131,18 @@ int main() {
 		if (DescriptorPoolOversizeTestAccess::OneShots(heap) != 1) {
 			std::fprintf(stderr, "kyty_shim_descriptor_pool_oversize: FAILED exact pool reclaimed before completion\n");
 			status = 1;
+		}
+		const auto retired_tick = master_semaphore.NextTick();
+		{
+			const FailExactAllocation inject_failure(master_semaphore.Handle(), retired_tick);
+			if (!heap.Commit(layout) || FailExactAllocation::calls != 2 ||
+			    FailExactAllocation::signal_result != VK_SUCCESS ||
+			    DescriptorPoolOversizeTestAccess::OneShots(heap) != 1 ||
+			    DescriptorPoolOversizeTestAccess::LastOneShotTick(heap) != master_semaphore.CurrentTick()) {
+				std::fprintf(stderr,
+				             "kyty_shim_descriptor_pool_oversize: FAILED exact retry after reclaiming a completed pool\n");
+				status = 1;
+			}
 		}
 
 		const auto persistent_set = heap.CommitPersistent(layout);
