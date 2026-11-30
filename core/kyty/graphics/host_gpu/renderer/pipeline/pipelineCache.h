@@ -487,7 +487,7 @@ public:
 	void Save();
 	static bool HasStartupPipelineData();
 	bool WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done, uint32_t& total,
-	                            bool& memory_paused);
+	                            bool& memory_paused, std::string* strict_failure = nullptr);
 	void FlushManifestRecording();
 	void StopManifestAdmission();
 	void CancelCompileWaits();
@@ -1236,7 +1236,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
                                  ComputePipelineCacheMode cache_mode,
                                  std::chrono::nanoseconds* driver_time = nullptr);
 bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                         const ShaderModule& module, vk::PipelineCache cache);
+                         const ShaderModule& module, vk::PipelineCache cache, vk::Result* lookup_result = nullptr);
 #if defined(ANYPS5_KYTY)
 [[nodiscard]] bool CanUseComputeBinaries(const GraphicContext& graphics, const ShaderModule& module);
 #endif

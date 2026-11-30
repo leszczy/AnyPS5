@@ -372,6 +372,9 @@ struct PipelineCache::ManifestState {
 	bool startup = false;
 	bool guest_released = false;
 	std::string_view startup_result = "ready";
+	bool checkpoint_scope = false;
+	std::unordered_set<uint64_t> checkpoint_predictions;
+	uint32_t checkpoint_compute_skipped = 0;
 	ManifestPromotion<GraphicsPipelineKey, GraphicsPipelineKeyHash> graphics_promotion;
 	ManifestPromotion<uint64_t>                                      compute_promotion;
 	uint32_t                                                         driver_waiting = 0;
@@ -700,6 +703,7 @@ struct PipelineCache::UseOrder {
 
 	std::unordered_map<uint64_t, uint32_t> rank;
 	uint32_t                               startup = 0;
+	bool                                   valid = false;
 	std::optional<std::chrono::steady_clock::time_point> first_use;
 	bool                                                 window_written = false;
 
@@ -752,6 +756,8 @@ void PipelineCache::OpenUseOrder(const std::filesystem::path& path) {
 	std::vector<bool>                  timed;
 	const auto                         bytes = ReadFile(path);
 	const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+	order.valid = text.size() > UseOrder::Header.size() && text.starts_with(UseOrder::Header) &&
+	              text[UseOrder::Header.size()] == '\n';
 	for (const auto line: Split(text, '\n')) {
 		if (line == "S") {
 			sessions.emplace_back();
@@ -764,6 +770,8 @@ void PipelineCache::OpenUseOrder(const std::filesystem::path& path) {
 		} else if (uint64_t hash = 0;
 		           !sessions.empty() && line.size() == 16 && ParseNumber(line, hash, 16)) {
 			sessions.back().push_back(hash);
+		} else if (!line.empty() && line != UseOrder::Header) {
+			order.valid = false;
 		}
 	}
 	for (size_t i = sessions.size(); i-- > 0;) {
@@ -1257,6 +1265,39 @@ void PipelineCache::OpenManifest() {
 		}
 		DecideRuntimeStrides(manifests);
 	}
+	const char* checkpoint_scope = std::getenv("KYTY_STARTUP_CHECKPOINT_SCOPE");
+	if (warm && checkpoint_scope != nullptr && std::string_view(checkpoint_scope) == "1") {
+		const auto valid_manifest = [&](const std::filesystem::path& path) -> const PipelineManifest* {
+			const auto found = std::ranges::find(files, path);
+			if (found == files.end()) return nullptr;
+			const auto& file = read_files[static_cast<size_t>(found - files.begin())];
+			return file.read && file.skipped == 0 && file.unlinked.empty() && !file.manifest.modules.empty()
+			           ? &file.manifest : nullptr;
+		};
+		const auto prediction_path = folders.back() / compute_name;
+		const auto* exact = valid_manifest(folders.back() / name);
+		const auto* predictions = valid_manifest(prediction_path);
+		const char* strict = std::getenv("KYTY_STARTUP_REQUIRE_READY");
+		if (strict != nullptr && std::string_view(strict) == "1" && Config::StartupWaitSeconds() != 0 &&
+		    m_use_order->valid && !m_use_order->rank.empty() && exact != nullptr && predictions != nullptr) {
+			for (const auto& module: predictions->modules) {
+				if (module.stage == ShaderType::Compute) state.checkpoint_predictions.insert(module.ProgramHash());
+			}
+			for (size_t i = 0; i < files.size(); i++) {
+				if (files[i] == prediction_path || !read_files[i].read) continue;
+				for (const auto& module: read_files[i].manifest.modules) {
+					state.checkpoint_predictions.erase(module.ProgramHash());
+				}
+			}
+			for (const auto hash: m_use_order->rank | std::views::keys) state.checkpoint_predictions.erase(hash);
+			state.checkpoint_scope = true;
+			ManifestLog("[kyty-startup] checkpoint_scope enabled speculative_compute_programs={} exact_modules={} "
+			            "observed_use_programs={}",
+			            state.checkpoint_predictions.size(), exact->modules.size(), m_use_order->rank.size());
+		} else {
+			ManifestLog("[kyty-startup] checkpoint_scope inactive: strict startup and valid exact, predictive, and use inputs are required");
+		}
+	}
 	for (const auto& path: files) {
 		auto&      file     = read_files[static_cast<size_t>(&path - files.data())];
 		auto&      loaded   = file.manifest;
@@ -1564,6 +1605,10 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 
 void PipelineCache::ReloadSharedManifest() {
 	auto&           state = *m_manifest;
+	if (state.checkpoint_scope) {
+		std::scoped_lock lock(state.mutex);
+		if (state.startup) return;
+	}
 	std::error_code error;
 	const auto      size = std::filesystem::file_size(state.shared_path, error);
 	if (error) return;
@@ -3540,7 +3585,11 @@ void PipelineCache::FinishStartupIfIdle() {
 		            state.module_failed[i] != 0 ? "failed" : "missing_code",
 		            state.module_failure[i].empty() ? "" : " detail=", state.module_failure[i]);
 	}
-	state.FinishStartup(unresolved_modules == 0 && unresolved_graphics == 0 &&
+	if (state.checkpoint_scope) {
+		ManifestLog("[kyty-startup] checkpoint_scope speculative_compute_misses_skipped={}", state.checkpoint_compute_skipped);
+	}
+	const bool checkpoint_error = state.checkpoint_scope && state.dropped.load(std::memory_order_relaxed) != 0;
+	state.FinishStartup(unresolved_modules == 0 && unresolved_graphics == 0 && !checkpoint_error &&
 	                            state.pipelines_failed == 0 && state.compute_failed == 0 &&
 	                            state.unsupported == 0 && state.unreadable == 0 ? "ready" : "partial");
 	ManifestLog("[kyty-startup] unresolved modules={} graphics_dependencies={} unsupported={} unreadable={}",
@@ -3570,11 +3619,19 @@ void PipelineCache::FinishStartupIfIdle() {
 }
 
 bool PipelineCache::WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done,
-                                           uint32_t& total, bool& memory_paused) {
-	if (!m_manifest_warm) return true;
+                                           uint32_t& total, bool& memory_paused, std::string* strict_failure) {
+	if (!m_manifest_warm) {
+		if (strict_failure == nullptr) return true;
+		*strict_failure = "startup pipeline manifest is disabled or unavailable";
+		return false;
+	}
 	auto& state = *m_manifest;
 	std::unique_lock lock(state.mutex);
 	const auto wait = std::chrono::seconds(Config::StartupWaitSeconds());
+	if (strict_failure != nullptr && wait.count() == 0) {
+		*strict_failure = "KYTY_STARTUP_REQUIRE_READY=1 requires a nonzero KYTY_STARTUP_WAIT_SECONDS";
+		return false;
+	}
 	if (!state.guest_released && state.startup && wait.count() != 0) {
 		const auto now = std::chrono::steady_clock::now();
 		if (!state.startup_wait) state.startup_wait.emplace(now, wait);
@@ -3582,10 +3639,22 @@ bool PipelineCache::WaitForStartupManifest(std::chrono::milliseconds timeout, ui
 		                                  [&] { return !state.startup; });
 		if (state.startup) {
 			const auto reason = state.startup_wait->ReleaseReason(std::chrono::steady_clock::now());
-			if (!reason.empty()) state.ReleaseGuest(reason);
+			if (!reason.empty()) {
+				if (strict_failure != nullptr) {
+					*strict_failure = fmt::format("startup pipeline preparation {}", reason);
+					return false;
+				}
+				state.ReleaseGuest(reason);
+			}
 		}
 	}
 	if (!state.startup) {
+		if (strict_failure != nullptr && (state.startup_result != "ready" || state.startup_total == 0 ||
+		                                 state.startup_done != state.startup_total)) {
+			*strict_failure = fmt::format("startup pipeline preparation ended with result {} and {}/{} jobs ready",
+			                              state.startup_result, state.startup_done, state.startup_total);
+			return false;
+		}
 		state.ReleaseGuest(state.startup_result);
 	} else if (wait.count() == 0) {
 		state.ReleaseGuest("background");
@@ -4237,13 +4306,25 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	const auto start = std::chrono::steady_clock::now();
 	Pipeline   pipeline;
 	const auto what  = fmt::format("compute pipeline {:016x}", module.info.shader_hash);
+	const bool checkpoint_prediction = !from_assets && state.checkpoint_scope &&
+	                                   state.checkpoint_predictions.contains(module.info.shader_hash);
+	bool checkpoint_skipped = false;
 	bool cache_hit = false;
 	bool admitted  = true;
 	bool       deferred = false;
 	const bool ran   = RunDroppable(state.dropped, from_assets, module.info.shader_hash, 0, what, [&] {
 		if (!resumed) {
-			cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache);
+			vk::Result lookup_result = vk::Result::eSuccess;
+			cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
+			                                checkpoint_prediction ? &lookup_result : nullptr);
 			if (cache_hit) return;
+			if (checkpoint_prediction && lookup_result == vk::Result::ePipelineCompileRequired) {
+				std::scoped_lock lock(state.mutex);
+				if (state.startup && !state.guest_released && !state.admission.Playing()) {
+					checkpoint_skipped = true;
+					return;
+				}
+			}
 		}
 		{
 			std::scoped_lock lock(state.mutex);
@@ -4276,6 +4357,12 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 #endif
 	{
 		std::scoped_lock lock(m_async_mutex);
+		if (checkpoint_skipped) {
+			m_claimed_compute.erase(module.id);
+#if defined(ANYPS5_KYTY)
+			std::atomic_ref<bool>(module.pipeline_requested).store(false, std::memory_order_relaxed);
+#endif
+		}
 #if defined(ANYPS5_KYTY)
 		if (release) {
 			m_released_compute.insert(module.id);
@@ -4301,6 +4388,10 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	m_async_finished.notify_all();
 	if (!admitted) return;
 	std::scoped_lock lock(state.mutex);
+	if (checkpoint_skipped) {
+		++state.checkpoint_compute_skipped;
+		return;
+	}
 	state.compute += created && !cache_hit ? 1u : 0u;
 	state.compute_cached += cache_hit ? 1u : 0u;
 	if (!created) {

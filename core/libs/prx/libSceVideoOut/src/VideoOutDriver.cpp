@@ -467,7 +467,13 @@ void VideoOutDriver::WarmStartupPipelines() {
 }
 
 extern "C" void VideoOutWarmPipelinesBeforeGuest_nid_no_patch() {
-    if (!AgcDriverHasStartupPipelineData_nid_postfix()) return;
+    if (!AgcDriverHasStartupPipelineData_nid_postfix()) {
+        const char* requireReady = std::getenv("KYTY_STARTUP_REQUIRE_READY");
+        if (requireReady != nullptr && std::strcmp(requireReady, "1") == 0) {
+            throw std::runtime_error("startup shader store and pipeline manifests are unavailable");
+        }
+        return;
+    }
     std::fprintf(stderr, "[kyty-startup] preparing pipelines before guest entry\n");
     VideoOutDriver::Get().WarmStartupPipelines();
     const auto now = std::chrono::steady_clock::now().time_since_epoch();

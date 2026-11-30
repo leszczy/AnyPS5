@@ -1755,7 +1755,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 }
 
 bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                         const ShaderModule& module, vk::PipelineCache cache) {
+                         const ShaderModule& module, vk::PipelineCache cache, vk::Result* lookup_result) {
+	if (lookup_result != nullptr) *lookup_result = vk::Result::eErrorFeatureNotPresent;
 	const bool driver_lookup = graphics.pipeline_cache_lookup_enabled && cache != nullptr;
 #if defined(ANYPS5_KYTY)
 	if (!driver_lookup && !CanUseComputeBinaries(graphics, module)) {
@@ -1766,9 +1767,25 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
 		return false;
 	}
 #endif
-	if (CreateComputePipeline(graphics, pipeline, module, cache, ComputePipelineCacheMode::Lookup) ==
-	        vk::Result::eSuccess &&
-	    pipeline.pipeline != nullptr) {
+#if defined(ANYPS5_KYTY)
+	if (lookup_result != nullptr) t_last_binary_lookup.pending_known_miss = false;
+#endif
+	const auto result = CreateComputePipeline(graphics, pipeline, module, cache, ComputePipelineCacheMode::Lookup);
+	if (lookup_result != nullptr) {
+		*lookup_result = result;
+#if defined(ANYPS5_KYTY)
+		const auto binary_result = t_last_binary_lookup.pending_known_miss ? t_last_binary_lookup.lookup.result
+		                                                                  : vk::Result::eSuccess;
+		if (result == vk::Result::ePipelineCompileRequired) {
+			if (static_cast<VkResult>(binary_result) < VK_SUCCESS) {
+				*lookup_result = binary_result;
+			} else if (!driver_lookup && binary_result != vk::Result::ePipelineCompileRequired) {
+				*lookup_result = vk::Result::eErrorFeatureNotPresent;
+			}
+		}
+#endif
+	}
+	if (result == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
 		return true;
 	}
 	MemoryTelemetry::Destroy(graphics.device, pipeline.pipeline);

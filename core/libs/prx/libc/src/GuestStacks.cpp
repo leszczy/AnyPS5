@@ -82,9 +82,13 @@ void PrepareGuestEntry_nid_no_patch() noexcept {
 #else
     const auto warm = reinterpret_cast<WarmPipelines>(dlsym(RTLD_DEFAULT, symbol));
 #endif
+    const char* requireReadyValue = std::getenv("KYTY_STARTUP_REQUIRE_READY");
+    const bool requireReady = requireReadyValue != nullptr && std::string_view(requireReadyValue) == "1";
+    bool prepared = false;
     if (warm != nullptr) {
         try {
             warm();
+            prepared = true;
         } catch (const ProcessShutdown&) {
             LibcAwaitExit_nid_postfix();
         } catch (const std::exception& error) {
@@ -92,6 +96,11 @@ void PrepareGuestEntry_nid_no_patch() noexcept {
         } catch (...) {
             std::fprintf(stderr, "[kyty-startup] preparing pipelines failed\n");
         }
+    }
+    if (requireReady && !prepared) {
+        std::fputs("[kyty-startup] guest entry blocked: startup pipelines were not ready\n", stderr);
+        LibcRequestExit_nid_postfix(1);
+        LibcAwaitExit_nid_postfix();
     }
     const char* shaderLog = std::getenv("KYTY_SHADER_VARIANT_LOG");
     const char* driverAudit = std::getenv("KYTY_PIPELINE_COMPILE_AUDIT");

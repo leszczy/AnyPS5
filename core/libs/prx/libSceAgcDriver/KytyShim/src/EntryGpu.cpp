@@ -633,7 +633,13 @@ extern "C" bool AgcDriverWaitForStartupManifest_nid_postfix(std::uint32_t* done,
     std::shared_lock gate(s.gate);
     KytyShim::Entry::CheckStopping();
     auto& cache = KytyShim::Entry::Renderer().GetPipelineCache();
-    return cache.WaitForStartupManifest(std::chrono::milliseconds(250), *done, *total, *memoryPaused);
+    const char* requireReady = std::getenv("KYTY_STARTUP_REQUIRE_READY");
+    const bool strict = requireReady != nullptr && std::string_view(requireReady) == "1";
+    std::string failure;
+    const bool ready = cache.WaitForStartupManifest(std::chrono::milliseconds(250), *done, *total, *memoryPaused,
+                                                    strict ? &failure : nullptr);
+    if (!failure.empty()) throw std::runtime_error(failure);
+    return ready;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
