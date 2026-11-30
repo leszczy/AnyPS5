@@ -41,6 +41,29 @@ vk::DescriptorPoolSize* FindSize(std::vector<vk::DescriptorPoolSize>& sizes,
 	return size == sizes.end() ? nullptr : &*size;
 }
 
+bool DescriptorMemoryPressure(vk::Result result) {
+	return result == vk::Result::eErrorOutOfHostMemory || result == vk::Result::eErrorOutOfDeviceMemory;
+}
+
+bool DescriptorPoolFull(vk::Result result) {
+	return result == vk::Result::eErrorOutOfPoolMemory || result == vk::Result::eErrorFragmentedPool;
+}
+
+void ReportPersistentDescriptorFailure(const char* operation, vk::Result result,
+                                       std::span<const vk::DescriptorPoolSize> sizes, size_t persistent_sets) {
+	std::string counts;
+	for (const auto& size: sizes) {
+		counts += " " + vk::to_string(size.type) + "=" + std::to_string(size.descriptorCount);
+	}
+	if (!DescriptorMemoryPressure(result) && !DescriptorPoolFull(result)) {
+		EXIT("persistent descriptor %s failed: %s (%zu live sets, layout:%s)\n", operation,
+		     vk::to_string(result).c_str(), persistent_sets, counts.c_str());
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-descriptors] persistent descriptor {} failed: {} ({} live sets, layout:{})\n",
+	    operation, vk::to_string(result), persistent_sets, counts));
+}
+
 bool Holds(std::span<const vk::DescriptorPoolSize> pool, std::span<const vk::DescriptorPoolSize> layout) {
 	return std::ranges::all_of(layout, [&](const auto& needed) {
 		const auto size = std::ranges::find(pool, needed.type, &vk::DescriptorPoolSize::type);
@@ -146,7 +169,7 @@ void DescriptorHeap::CreateRuntimeTableLayout() {
 	LOGF("Run-time image tables: up to %u sampled images per dispatch\n", m_graphics.runtime_table_limit);
 }
 
-void DescriptorHeap::NextRuntimeTablePool(uint32_t descriptors) {
+vk::Result DescriptorHeap::NextRuntimeTablePool(uint32_t descriptors) {
 	if (m_table_pool.pool != nullptr) m_table_pending.emplace_back(m_table_pool, m_master_semaphore.CurrentTick());
 	m_table_pool = {};
 	++m_table_generation;
@@ -173,18 +196,17 @@ void DescriptorHeap::NextRuntimeTablePool(uint32_t descriptors) {
 		create.maxSets       = TablePoolSets;
 		create.poolSizeCount = 1;
 		create.pPoolSizes    = &size;
-		EXIT_IF(MemoryTelemetry::Create(m_graphics.device, create, m_table_pool.pool) != vk::Result::eSuccess);
+		const auto result = MemoryTelemetry::Create(m_graphics.device, create, m_table_pool.pool);
+		if (result != vk::Result::eSuccess) return result;
 		m_table_pool.descriptors = size.descriptorCount;
 	}
 	m_table_free      = m_table_pool.descriptors;
 	m_table_free_sets = TablePoolSets;
+	return vk::Result::eSuccess;
 }
 
-vk::DescriptorSet DescriptorHeap::CommitRuntimeTable(uint32_t descriptors) {
+vk::DescriptorSet DescriptorHeap::CommitRuntimeTable(uint32_t descriptors, bool under_pressure) {
 	EXIT_IF(!m_graphics.runtime_table_layout || descriptors == 0u || descriptors > m_graphics.runtime_table_limit);
-	if (m_table_pool.pool == nullptr || m_table_free < descriptors || m_table_free_sets == 0u) {
-		NextRuntimeTablePool(descriptors);
-	}
 	vk::DescriptorSetVariableDescriptorCountAllocateInfo variable {};
 	variable.descriptorSetCount = 1;
 	variable.pDescriptorCounts  = &descriptors;
@@ -193,11 +215,29 @@ vk::DescriptorSet DescriptorHeap::CommitRuntimeTable(uint32_t descriptors) {
 	allocate.descriptorSetCount = 1;
 	allocate.pSetLayouts        = &m_graphics.runtime_table_layout;
 	vk::DescriptorSet set;
-	allocate.descriptorPool = m_table_pool.pool;
-	if (m_graphics.device.allocateDescriptorSets(&allocate, &set) != vk::Result::eSuccess) {
-		NextRuntimeTablePool(descriptors);
+	const auto allocate_set = [&] {
 		allocate.descriptorPool = m_table_pool.pool;
-		EXIT_IF(m_graphics.device.allocateDescriptorSets(&allocate, &set) != vk::Result::eSuccess);
+		return m_graphics.device.allocateDescriptorSets(&allocate, &set);
+	};
+	auto result = vk::Result::eErrorOutOfPoolMemory;
+	if (m_table_pool.pool != nullptr && m_table_free >= descriptors && m_table_free_sets != 0u) {
+		result = allocate_set();
+	}
+	if (!under_pressure && DescriptorPoolFull(result)) {
+		result = NextRuntimeTablePool(descriptors);
+		if (result == vk::Result::eSuccess) result = allocate_set();
+	}
+	if (result != vk::Result::eSuccess) {
+		if (!DescriptorMemoryPressure(result) && !DescriptorPoolFull(result)) {
+			EXIT("runtime table set allocation failed: %s (%u sampled images)\n",
+			     vk::to_string(result).c_str(), descriptors);
+		}
+		const auto reclaimed = ReclaimCompletedPools();
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-descriptors] runtime table fallback for {} sampled images after {} ({} pools reclaimed)\n",
+		    descriptors, vk::to_string(result), reclaimed));
+		const std::array sizes {vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, descriptors}};
+		return AllocateOneShot(m_graphics.runtime_table_layout, sizes, &variable, result);
 	}
 	m_table_free -= descriptors;
 	--m_table_free_sets;
@@ -206,13 +246,17 @@ vk::DescriptorSet DescriptorHeap::CommitRuntimeTable(uint32_t descriptors) {
 
 vk::DescriptorSet DescriptorHeap::CommitPersistentRuntimeTable(uint32_t descriptors) {
 	EXIT_IF(!m_graphics.runtime_table_layout || descriptors == 0u || descriptors > m_graphics.runtime_table_limit);
-	const vk::DescriptorPoolSize size {vk::DescriptorType::eSampledImage, descriptors};
+	const std::array sizes {vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, descriptors}};
 	vk::DescriptorPoolCreateInfo create {};
 	create.maxSets       = 1;
 	create.poolSizeCount = 1;
-	create.pPoolSizes    = &size;
+	create.pPoolSizes    = sizes.data();
 	vk::DescriptorPool pool;
-	EXIT_IF(MemoryTelemetry::Create(m_graphics.device, create, pool) != vk::Result::eSuccess);
+	const auto pool_result = MemoryTelemetry::Create(m_graphics.device, create, pool);
+	if (pool_result != vk::Result::eSuccess) {
+		ReportPersistentDescriptorFailure("runtime table pool creation", pool_result, sizes, m_persistent_pools.size());
+		return {};
+	}
 	vk::DescriptorSetVariableDescriptorCountAllocateInfo variable {};
 	variable.descriptorSetCount = 1;
 	variable.pDescriptorCounts  = &descriptors;
@@ -222,7 +266,12 @@ vk::DescriptorSet DescriptorHeap::CommitPersistentRuntimeTable(uint32_t descript
 	allocate.descriptorSetCount = 1;
 	allocate.pSetLayouts        = &m_graphics.runtime_table_layout;
 	vk::DescriptorSet set;
-	EXIT_IF(m_graphics.device.allocateDescriptorSets(&allocate, &set) != vk::Result::eSuccess);
+	const auto result = m_graphics.device.allocateDescriptorSets(&allocate, &set);
+	if (result != vk::Result::eSuccess) {
+		MemoryTelemetry::Destroy(m_graphics.device, pool);
+		ReportPersistentDescriptorFailure("runtime table set allocation", result, sizes, m_persistent_pools.size());
+		return {};
+	}
 	m_persistent_pools.emplace(set, pool);
 	return set;
 }
@@ -248,6 +297,7 @@ DescriptorHeap::~DescriptorHeap() {
 		m_master_semaphore.Wait(tick);
 		MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
 	}
+	for (const auto& entry: m_one_shot_pools) MemoryTelemetry::Destroy(m_graphics.device, entry.first);
 }
 
 vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
@@ -304,14 +354,22 @@ vk::DescriptorSet DescriptorHeap::CommitPersistent(vk::DescriptorSetLayout layou
 	create.poolSizeCount = static_cast<uint32_t>(sizes.size());
 	create.pPoolSizes    = sizes.data();
 	vk::DescriptorPool pool;
-	EXIT_IF(MemoryTelemetry::Create(m_graphics.device, create, pool) !=
-	        vk::Result::eSuccess);
+	const auto pool_result = MemoryTelemetry::Create(m_graphics.device, create, pool);
+	if (pool_result != vk::Result::eSuccess) {
+		ReportPersistentDescriptorFailure("pool creation", pool_result, sizes, m_persistent_pools.size());
+		return {};
+	}
 	vk::DescriptorSetAllocateInfo allocate {};
 	allocate.descriptorPool     = pool;
 	allocate.descriptorSetCount = 1;
 	allocate.pSetLayouts        = &layout;
 	vk::DescriptorSet set;
-	EXIT_IF(m_graphics.device.allocateDescriptorSets(&allocate, &set) != vk::Result::eSuccess);
+	const auto result = m_graphics.device.allocateDescriptorSets(&allocate, &set);
+	if (result != vk::Result::eSuccess) {
+		MemoryTelemetry::Destroy(m_graphics.device, pool);
+		ReportPersistentDescriptorFailure("set allocation", result, sizes, m_persistent_pools.size());
+		return {};
+	}
 	m_persistent_pools.emplace(set, pool);
 	return set;
 }
@@ -327,10 +385,11 @@ void DescriptorHeap::ReleasePersistent(vk::DescriptorSet set) {
 
 void DescriptorHeap::TrimCompletedPools() {
 	++m_trims;
-	if (m_pending_pools.size() <= SparePools) {
+	if (m_pending_pools.size() <= SparePools && m_one_shot_pools.empty()) {
 		return;
 	}
 	m_master_semaphore.Refresh();
+	(void)ReclaimCompletedOneShotPools();
 	while (m_pending_pools.size() > SparePools && m_master_semaphore.IsFree(m_pending_pools[SparePools].second) &&
 	       m_trims - m_pending_pools.front().first.retired_trim > SpareIdleTrims) {
 		MemoryTelemetry::Destroy(m_graphics.device, m_pending_pools.front().first.pool);
@@ -367,6 +426,35 @@ void DescriptorHeap::RetireCurrentPool() {
 	m_current_pool = {};
 }
 
+size_t DescriptorHeap::ReclaimCompletedOneShotPools() {
+	size_t reclaimed = 0;
+	while (!m_one_shot_pools.empty() && m_master_semaphore.IsFree(m_one_shot_pools.front().second)) {
+		MemoryTelemetry::Destroy(m_graphics.device, m_one_shot_pools.front().first);
+		m_one_shot_pools.pop_front();
+		++reclaimed;
+	}
+	return reclaimed;
+}
+
+size_t DescriptorHeap::ReclaimCompletedPools() {
+	m_master_semaphore.Refresh();
+	size_t reclaimed = ReclaimCompletedOneShotPools();
+	while (!m_pending_pools.empty() && m_master_semaphore.IsFree(m_pending_pools.front().second)) {
+		MemoryTelemetry::Destroy(m_graphics.device, m_pending_pools.front().first.pool);
+		m_pending_pools.pop_front();
+		++reclaimed;
+	}
+	while (!m_table_pending.empty() && m_master_semaphore.IsFree(m_table_pending.front().second)) {
+		MemoryTelemetry::Destroy(m_graphics.device, m_table_pending.front().first.pool);
+		m_table_pending.pop_front();
+		++reclaimed;
+	}
+	for (const auto& pool: m_table_spare) MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
+	reclaimed += m_table_spare.size();
+	m_table_spare.clear();
+	return reclaimed;
+}
+
 bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, Batch& batch) {
 	const auto& needs = LayoutSizes(layout);
 	uint32_t    count = std::min(DescriptorSetBatch, m_free_sets);
@@ -374,6 +462,10 @@ bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, Batch& batch) {
 		const auto* free = FindSize(m_free, needed.type);
 		count =
 		    std::min(count, free == nullptr ? 0 : free->descriptorCount / needed.descriptorCount);
+		if (needed.type == vk::DescriptorType::eSampledImage &&
+		    needed.descriptorCount >= ShaderRecompiler::IR::MaxIndirectDescriptorProbes / 2u) {
+			count = std::min(count, 1u);
+		}
 	}
 	if (count == 0) {
 		return false;
@@ -387,10 +479,27 @@ bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, Batch& batch) {
 	allocate.descriptorSetCount = count;
 	allocate.pSetLayouts        = layouts.data();
 
-	const auto result = m_graphics.device.allocateDescriptorSets(&allocate, batch.sets.data());
+	auto result = m_graphics.device.allocateDescriptorSets(&allocate, batch.sets.data());
+	if (DescriptorMemoryPressure(result)) {
+		const auto reclaimed = ReclaimCompletedPools();
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-descriptors] transient allocation of {} sets failed: {}. Reclaimed {} descriptor pools\n",
+		    count, vk::to_string(result), reclaimed));
+		if (count > 1 || reclaimed != 0) {
+			count = 1;
+			allocate.descriptorSetCount = count;
+			result = m_graphics.device.allocateDescriptorSets(&allocate, batch.sets.data());
+		}
+		if (DescriptorMemoryPressure(result)) {
+			batch.sets[0] = AllocateOneShot(layout, result);
+			batch.size = 1;
+			return true;
+		}
+	}
 	if (result != vk::Result::eSuccess) {
-		EXIT_IF(result != vk::Result::eErrorOutOfPoolMemory &&
-		        result != vk::Result::eErrorFragmentedPool);
+		if (!DescriptorPoolFull(result)) {
+			EXIT("transient descriptor allocation of %u sets failed: %s\n", count, vk::to_string(result).c_str());
+		}
 		m_free_sets = 0;
 		return false;
 	}
@@ -400,6 +509,49 @@ bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, Batch& batch) {
 	}
 	batch.size = count;
 	return true;
+}
+
+vk::DescriptorSet DescriptorHeap::AllocateOneShot(vk::DescriptorSetLayout layout, vk::Result previous_result) {
+	return AllocateOneShot(layout, LayoutSizes(layout), nullptr, previous_result);
+}
+
+vk::DescriptorSet DescriptorHeap::AllocateOneShot(vk::DescriptorSetLayout layout,
+                                                 std::span<const vk::DescriptorPoolSize> sizes,
+                                                 const void* next, vk::Result previous_result) {
+	std::string counts;
+	for (const auto& size: sizes) {
+		counts += " " + vk::to_string(size.type) + "=" + std::to_string(size.descriptorCount);
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-descriptors] trying a one-shot descriptor pool after {}. Layout:{}\n",
+	    vk::to_string(previous_result), counts));
+
+	vk::DescriptorPoolCreateInfo create {};
+	create.maxSets       = 1;
+	create.poolSizeCount = static_cast<uint32_t>(sizes.size());
+	create.pPoolSizes    = sizes.data();
+	vk::DescriptorPool pool;
+	const auto pool_result = MemoryTelemetry::Create(m_graphics.device, create, pool);
+	if (pool_result != vk::Result::eSuccess) {
+		EXIT("one-shot descriptor pool creation failed: %s (layout:%s)\n",
+		     vk::to_string(pool_result).c_str(), counts.c_str());
+	}
+
+	vk::DescriptorSetAllocateInfo allocate {};
+	allocate.pNext              = next;
+	allocate.descriptorPool     = pool;
+	allocate.descriptorSetCount = 1;
+	allocate.pSetLayouts        = &layout;
+	vk::DescriptorSet set;
+	const auto result = m_graphics.device.allocateDescriptorSets(&allocate, &set);
+	if (result != vk::Result::eSuccess) {
+		MemoryTelemetry::Destroy(m_graphics.device, pool);
+		EXIT("one-shot descriptor set allocation failed: %s (layout:%s)\n",
+		     vk::to_string(result).c_str(), counts.c_str());
+	}
+
+	m_one_shot_pools.emplace_back(pool, m_master_semaphore.CurrentTick());
+	return set;
 }
 
 void DescriptorHeap::CreateDescriptorPool(std::span<const vk::DescriptorPoolSize> sizes) {

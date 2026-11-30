@@ -23,7 +23,7 @@ public:
 
 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
 	[[nodiscard]] vk::DescriptorSet CommitPersistent(vk::DescriptorSetLayout layout);
-	[[nodiscard]] vk::DescriptorSet CommitRuntimeTable(uint32_t descriptors);
+	[[nodiscard]] vk::DescriptorSet CommitRuntimeTable(uint32_t descriptors, bool under_pressure = false);
 	[[nodiscard]] vk::DescriptorSet CommitPersistentRuntimeTable(uint32_t descriptors);
 	[[nodiscard]] uint64_t          RuntimeTablePoolGeneration() const { return m_table_generation; }
 	[[nodiscard]] uint64_t          LayoutDescriptors(vk::DescriptorSetLayout layout);
@@ -57,13 +57,19 @@ private:
 	};
 
 	[[nodiscard]] bool Allocate(vk::DescriptorSetLayout layout, Batch& batch);
+	[[nodiscard]] vk::DescriptorSet AllocateOneShot(vk::DescriptorSetLayout layout, vk::Result previous_result);
+	[[nodiscard]] vk::DescriptorSet AllocateOneShot(vk::DescriptorSetLayout layout,
+	                                               std::span<const vk::DescriptorPoolSize> sizes,
+	                                               const void* next, vk::Result previous_result);
+	[[nodiscard]] size_t ReclaimCompletedOneShotPools();
 	[[nodiscard]] const std::vector<vk::DescriptorPoolSize>&
 	     LayoutSizes(vk::DescriptorSetLayout layout);
 	void CreateDescriptorPool(std::span<const vk::DescriptorPoolSize> sizes);
 	void UsePool(Pool pool);
 	void RetireCurrentPool();
+	[[nodiscard]] size_t ReclaimCompletedPools();
 	void CreateRuntimeTableLayout();
-	void NextRuntimeTablePool(uint32_t descriptors);
+	[[nodiscard]] vk::Result NextRuntimeTablePool(uint32_t descriptors);
 
 	struct TablePool {
 		vk::DescriptorPool pool        = nullptr;
@@ -76,6 +82,7 @@ private:
 	std::vector<vk::DescriptorPoolSize>                m_free;
 	uint32_t                                           m_free_sets = 0;
 	std::deque<std::pair<Pool, uint64_t>>              m_pending_pools;
+	std::deque<std::pair<vk::DescriptorPool, uint64_t>> m_one_shot_pools;
 	uint64_t                                           m_trims = 0;
 	std::unordered_map<vk::DescriptorSet, vk::DescriptorPool> m_persistent_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Batch> m_sets;

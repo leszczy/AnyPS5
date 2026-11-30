@@ -2722,6 +2722,8 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 		ranges.push_back({&resolution, resolution.generation, table, range.root, range.base, range.count});
 		total = std::max(total, range.base + range.count);
 		mix(reinterpret_cast<uintptr_t>(&resolution));
+		mix(range.root);
+		mix((uint64_t {range.base} << 32u) | range.count);
 		if (table) {
 			mix(table->base);
 			mix(table->size);
@@ -2947,6 +2949,7 @@ vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared
 	}
 	auto&                   semaphore = m_context.GetCommandScheduler().GetMasterSemaphore();
 	RuntimeTableState::Set* chosen    = nullptr;
+	bool                    under_pressure = false;
 	for (int pass = 0; pass < 2 && chosen == nullptr; ++pass) {
 		if (pass == 1) semaphore.Refresh();
 		for (auto& entry: state.ring) {
@@ -2954,8 +2957,13 @@ vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared
 		}
 	}
 	if (chosen == nullptr && state.ring.size() < MaxRuntimeRingSets) {
-		chosen = &state.ring.emplace_back(RuntimeTableState::Set {heap.CommitPersistentRuntimeTable(state.capacity), 0, 0});
-		m_runtime_state_descriptors += state.capacity;
+		if (const auto set = heap.CommitPersistentRuntimeTable(state.capacity)) {
+			chosen = &state.ring.emplace_back(RuntimeTableState::Set {set, 0, 0});
+			m_runtime_state_descriptors += state.capacity;
+		} else {
+			TrimRuntimeTableStates();
+			under_pressure = true;
+		}
 	}
 	const auto changed_since = [&](uint64_t version) {
 		m_runtime_write_slots.clear();
@@ -2967,7 +2975,7 @@ vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared
 		                            m_runtime_write_slots.end());
 	};
 	if (chosen == nullptr) {
-		const auto set    = heap.CommitRuntimeTable(state.total);
+		const auto set    = heap.CommitRuntimeTable(state.total, under_pressure);
 		const auto source = state.current < state.ring.size() ? state.ring[state.current] : RuntimeTableState::Set {};
 		if (source.set && source.version != 0u && source.version >= state.log_floor) {
 			vk::CopyDescriptorSet copy {};
@@ -4245,8 +4253,10 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		return &entry;
 	};
 	if (state.ring.size() < MaxRingSets) {
+		const auto set = heap.CommitPersistent(layout);
+		if (!set) return nullptr;
 		auto& entry       = state.ring.emplace_back();
-		entry.set         = heap.CommitPersistent(layout);
+		entry.set         = set;
 		entry.descriptors = heap.LayoutDescriptors(layout);
 		return assign(entry);
 	}
@@ -4260,7 +4270,11 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		return nullptr;
 	}
 	heap.ReleasePersistent(oldest->set);
-	oldest->set         = heap.CommitPersistent(layout);
+	oldest->set = heap.CommitPersistent(layout);
+	if (!oldest->set) {
+		state.ring.erase(state.ring.begin() + (oldest - state.ring.data()));
+		return nullptr;
+	}
 	oldest->descriptors = heap.LayoutDescriptors(layout);
 	return assign(*oldest);
 }
@@ -4816,7 +4830,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					if (table.copied || !state.valid) {
 						continue;
 					}
-					if (!state.slot_set) {
+					if (!state.source_layout) {
 						std::vector<vk::DescriptorSetLayoutBinding> sources;
 						for (const auto& other: table_ranges) {
 							if (other.state != &state) continue;
@@ -4831,8 +4845,9 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 						std::ranges::sort(sources, {}, &vk::DescriptorSetLayoutBinding::binding);
 						state.source_layout        = TableSourceLayout(sources);
 						state.slot_set             = heap.CommitPersistent(state.source_layout);
-						state.slot_set_descriptors = heap.LayoutDescriptors(state.source_layout);
+						if (state.slot_set) state.slot_set_descriptors = heap.LayoutDescriptors(state.source_layout);
 					}
+					if (!state.slot_set) continue;
 					AppendImageTableSeed(table.binding, NativeDescriptorType(table.kind),
 					                     {.base        = table.base,
 					                      .capacity    = table.capacity,
@@ -4862,10 +4877,14 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			EXIT_IF(owner != nullptr);
 			owner = prepared;
 		}
-		if (owner == nullptr && !m_runtime_empty_set) {
-			m_runtime_empty_set = m_context.GetDescriptorHeap().CommitPersistentRuntimeTable(1u);
+		vk::DescriptorSet set;
+		if (owner != nullptr) {
+			set = CommitRuntimeTables(*owner);
+		} else {
+			auto& heap = m_context.GetDescriptorHeap();
+			if (!m_runtime_empty_set) m_runtime_empty_set = heap.CommitPersistentRuntimeTable(1u);
+			set = m_runtime_empty_set ? m_runtime_empty_set : heap.CommitRuntimeTable(1u, true);
 		}
-		const auto set      = owner != nullptr ? CommitRuntimeTables(*owner) : m_runtime_empty_set;
 		m_runtime_table_set = set;
 		vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, ShaderRecompiler::IR::RuntimeTableSet, 1,
 		                             &set, 0, nullptr);
