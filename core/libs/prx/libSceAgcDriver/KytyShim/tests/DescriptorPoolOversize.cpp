@@ -12,6 +12,12 @@ namespace Libs::Graphics {
 struct DescriptorPoolOversizeTestAccess {
 	static size_t OneShots(const DescriptorHeap& heap) { return heap.m_one_shot_pools.size(); }
 	static uint64_t LastOneShotTick(const DescriptorHeap& heap) { return heap.m_one_shot_pools.back().second; }
+#if defined(ANYPS5_KYTY)
+	static size_t Reclaim(DescriptorHeap& heap) { return heap.ReclaimOneShotUnderPressure(); }
+	static vk::DescriptorSet FinalOneShot(DescriptorHeap& heap, vk::DescriptorSetLayout layout) {
+		return heap.AllocateOneShot(layout, vk::Result::eErrorOutOfDeviceMemory);
+	}
+#endif
 };
 
 }
@@ -44,6 +50,53 @@ struct FailExactAllocation {
 		return original(device, info, sets);
 	}
 };
+
+#if defined(ANYPS5_KYTY)
+struct RetirementWaitProbe {
+	PFN_vkWaitSemaphores original = VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitSemaphores;
+	inline static RetirementWaitProbe* active = nullptr;
+	uint32_t calls = 0;
+	uint64_t tick = 0;
+	uint64_t timeout = 0;
+	bool complete = false;
+
+	RetirementWaitProbe() {
+		active = this;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitSemaphores = Wait;
+	}
+	~RetirementWaitProbe() {
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitSemaphores = original;
+		active = nullptr;
+	}
+
+	static VKAPI_ATTR VkResult VKAPI_CALL Wait(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout) {
+		auto& probe = *active;
+		++probe.calls;
+		probe.tick = info->pValues[0];
+		probe.timeout = timeout;
+		if (!probe.complete) return VK_TIMEOUT;
+		const VkSemaphoreSignalInfo signal {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, info->pSemaphores[0],
+		                                    probe.tick};
+		const auto result = VULKAN_HPP_DEFAULT_DISPATCHER.vkSignalSemaphore(device, &signal);
+		return result == VK_SUCCESS ? probe.original(device, info, timeout) : result;
+	}
+};
+
+bool CheckSubmittedRetirement(DescriptorHeap& heap, MasterSemaphore& timeline, vk::DescriptorSetLayout layout) {
+	using Access = DescriptorPoolOversizeTestAccess;
+	RetirementWaitProbe probe;
+	if (Access::Reclaim(heap) != 0 || probe.calls != 0) return false;
+	const auto tick = timeline.NextTick();
+	if (Access::Reclaim(heap) != 0 || probe.calls != 0) return false;
+	timeline.NoteSubmitted(tick, {}, {});
+	if (Access::Reclaim(heap) != 0 || probe.calls != 1 || probe.tick != tick || probe.timeout == 0 ||
+	    probe.timeout > 25'000'000 || Access::OneShots(heap) != 1) return false;
+	probe.complete = true;
+	const FailExactAllocation inject_failure;
+	return Access::FinalOneShot(heap, layout) && FailExactAllocation::calls == 2 && probe.calls == 2 &&
+	       probe.tick == tick && Access::OneShots(heap) == 1 && Access::LastOneShotTick(heap) == timeline.CurrentTick();
+}
+#endif
 
 bool RequireVulkan() {
 	const char* value = std::getenv("ANYPS5_REQUIRE_VULKAN");
@@ -145,6 +198,12 @@ int main() {
 			}
 		}
 
+#if defined(ANYPS5_KYTY)
+		if (!CheckSubmittedRetirement(heap, master_semaphore, layout)) {
+			std::fprintf(stderr, "kyty_shim_descriptor_pool_oversize: FAILED bounded submitted retirement retry\n");
+			status = 1;
+		}
+#endif
 		const auto persistent_set = heap.CommitPersistent(layout);
 		if (!persistent_set) {
 			std::fprintf(stderr,

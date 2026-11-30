@@ -77,6 +77,7 @@ private:
 	void UsePool(Pool pool);
 	void RetireCurrentPool();
 	[[nodiscard]] size_t ReclaimCompletedPools();
+	[[nodiscard]] size_t ReclaimOneShotUnderPressure();
 	void CreateRuntimeTableLayout();
 	[[nodiscard]] vk::Result NextRuntimeTablePool(uint32_t descriptors);
 

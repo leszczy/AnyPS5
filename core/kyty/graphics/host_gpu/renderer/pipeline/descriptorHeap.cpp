@@ -477,6 +477,44 @@ size_t DescriptorHeap::ReclaimCompletedPools() {
 	return reclaimed;
 }
 
+size_t DescriptorHeap::ReclaimOneShotUnderPressure() {
+	const auto completed = ReclaimCompletedPools();
+#if defined(ANYPS5_KYTY)
+	if (completed != 0) return completed;
+	const auto submitted = m_master_semaphore.SubmittedTick();
+	const auto current   = m_master_semaphore.CurrentTick();
+	const auto reached   = m_master_semaphore.KnownGpuTick();
+	uint64_t   target    = 0;
+	const auto consider  = [&](const auto& pending) {
+		if (pending.empty()) return;
+		const auto tick = pending.front().second;
+		if (reached < tick && tick <= submitted && tick < current && (target == 0 || tick < target)) target = tick;
+	};
+	consider(m_one_shot_pools);
+	consider(m_pending_pools);
+	consider(m_table_pending);
+	if (target == 0) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-descriptors] no submitted retirement to wait for (GPU {}, submitted {}, current {}; "
+		    "{} exact, {} transient, {} table pools pending)\n",
+		    reached, submitted, current, m_one_shot_pools.size(), m_pending_pools.size(), m_table_pending.size()));
+		return 0;
+	}
+	const auto semaphore = m_master_semaphore.Handle();
+	const vk::SemaphoreWaitInfo wait {.semaphoreCount = 1, .pSemaphores = &semaphore, .pValues = &target};
+	constexpr uint64_t WaitNs = 25'000'000;
+	const auto result = m_graphics.device.waitSemaphores(&wait, WaitNs);
+	const size_t reclaimed = result == vk::Result::eSuccess ? ReclaimCompletedPools() : 0;
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-descriptors] waited for submitted retirement {} (GPU {}, submitted {}, current {}): {}; "
+	    "reclaimed {} descriptor pools\n",
+	    target, reached, submitted, current, vk::to_string(result), reclaimed));
+	return reclaimed;
+#else
+	return completed;
+#endif
+}
+
 bool DescriptorHeap::Allocate(vk::DescriptorSetLayout layout, Batch& batch) {
 	const auto& needs = LayoutSizes(layout);
 	uint32_t    count = std::min(DescriptorSetBatch, m_free_sets);
@@ -548,7 +586,10 @@ vk::DescriptorSet DescriptorHeap::AllocateOneShot(vk::DescriptorSetLayout layout
 	    "[kyty-descriptors] trying a one-shot descriptor pool after {}. Layout:{}\n",
 	    vk::to_string(previous_result), counts));
 
-	const auto one_shot = TryAllocateOneShot(layout, sizes, next);
+	auto one_shot = TryAllocateOneShot(layout, sizes, next);
+	if (DescriptorMemoryPressure(one_shot.result) && ReclaimOneShotUnderPressure() != 0) {
+		one_shot = TryAllocateOneShot(layout, sizes, next);
+	}
 	if (one_shot.result != vk::Result::eSuccess) {
 		EXIT("one-shot descriptor %s failed: %s (layout:%s)\n", one_shot.operation,
 		     vk::to_string(one_shot.result).c_str(), counts.c_str());
