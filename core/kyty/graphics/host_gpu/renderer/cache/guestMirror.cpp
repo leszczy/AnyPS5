@@ -16,6 +16,7 @@
 #include <bit>
 #include <chrono>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -34,6 +35,19 @@ constexpr uint64_t ProbeWaitNs = 5'000'000'000;
 
 std::atomic<VkBuffer> g_mirror_buffer {VK_NULL_HANDLE};
 PFN_vkCmdUpdateBuffer g_update_buffer = nullptr;
+
+bool WaitForDedicatedSparseBindsOnHost(const GraphicContext& graphics) {
+#if defined(_WIN32) && defined(ANYPS5_KYTY)
+	static const bool requested = [] {
+		const char* value = std::getenv("KYTY_SYNC_SPARSE_BINDS");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return requested && graphics.GetPhysicalDeviceProperties().vendorID == 0x10de;
+#else
+	(void)graphics;
+	return false;
+#endif
+}
 
 void VKAPI_CALL UpdateOutsideMirror(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
                                     const void* data) {
@@ -271,6 +285,9 @@ GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> siz
 	    graphics.sparse_family, m_memory_types,
 	    m_size > properties13.maxBufferSize ? fmt::format(", above maxBufferSize ({})", Gib(properties13.maxBufferSize))
 	                                        : std::string {});
+	if (!m_shared_queue && WaitForDedicatedSparseBindsOnHost(graphics)) {
+		m_description += "; waiting for dedicated sparse binds on the host (KYTY_SYNC_SPARSE_BINDS=1)";
+	}
 	auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
 	if (dispatch.vkCmdUpdateBuffer != UpdateOutsideMirror) {
 		g_update_buffer            = dispatch.vkCmdUpdateBuffer;
@@ -608,6 +625,7 @@ GuestMirror::Wait GuestMirror::Submit() {
 		WaitBound(posted);
 		return {};
 	}
+	if (WaitForDedicatedSparseBindsOnHost(m_graphics)) WaitBound(posted);
 	return {m_semaphore, posted};
 }
 
