@@ -94,9 +94,9 @@
     ]
   },
   "portable_text_sha256": {
-    ".kpm": "ae0dd28419e50edb61bee70170ed869ac06e2ccc8998662bce91d42a340135d9",
-    ".compute.kpm": "6fdf805d87c13c0ed1e782f160bf0f70dbdd4ad8c0eb95a4ba60857625191752",
-    ".graphics.kpm": "f08017dadc628e557ccd601d651fb115cb781016ab97d1e20a2cafdddf4d70e7",
-    ".use": "751f2f2cec4a40aa1610df04329cdadccac4ba883a7016c169b62974379a5d81"
+    ".kpm": "eb9df94215427740b3e2db624c0755dc6bfb902d3bb671a1bfbde4c81a60c2b7",
+    ".compute.kpm": "9df5021f014a6e8f01a3bdc9fd9d0f486d46d741eb2ff969e0a24483db557c69",
+    ".graphics.kpm": "1c7de2f4b6cc448a8bc182bab1d964e60612b3a116c240e4bbb23a8ade789c11",
+    ".use": "fc13a20e58008b752d4eacdce82147d10f71d384a5389fb8c387c9a90323cbf9"
   }
 }
