@@ -520,36 +520,47 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		VmaAllocationInfo info {};
 		const auto* create = static_cast<const vk::ImageCreateInfo::NativeType*>(image_info);
 		auto result = vk::Result::eErrorOutOfDeviceMemory;
+		VkResult pressure_spill_result = VK_RESULT_MAX_ENUM;
+		VkResult main_result = VK_RESULT_MAX_ENUM;
+		VkResult main_retry_result = VK_RESULT_MAX_ENUM;
+		VkResult host_fallback_result = VK_RESULT_MAX_ENUM;
+		VkResult unrestricted_fallback_result = VK_RESULT_MAX_ENUM;
+		uint32_t host_fallback_types = 0;
 		const bool texture = heap_texture ||
 		                     (allocation == ImageAllocation::Texture && category != MemoryTelemetry::Kind::Depth);
-		if (const uint32_t types = texture ? TextureSpillTypes(*this) : 0; types != 0) {
+		const uint32_t pressure_spill_types = texture ? TextureSpillTypes(*this) : 0;
+		if (pressure_spill_types != 0) {
 			VmaAllocationCreateInfo spill_info {};
 			spill_info.flags          = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-			spill_info.memoryTypeBits = types;
-			result = static_cast<vk::Result>(vmaCreateImage(
-			    spill_allocator, create, &spill_info, &native_image, &image.allocation, &info));
+			spill_info.memoryTypeBits = pressure_spill_types;
+			pressure_spill_result =
+			    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
+			result = static_cast<vk::Result>(pressure_spill_result);
 			image.spilled = result == vk::Result::eSuccess;
 		}
 		if (result != vk::Result::eSuccess) {
-			result = static_cast<vk::Result>(vmaCreateImage(
-			    allocator, create, &alloc_info, &native_image, &image.allocation, &info));
+			main_result =
+			    vmaCreateImage(allocator, create, &alloc_info, &native_image, &image.allocation, &info);
+			result = static_cast<vk::Result>(main_result);
 		}
 		if (result != vk::Result::eSuccess) {
 			DestroyRecycledImages(allocator);
-			result = static_cast<vk::Result>(vmaCreateImage(
-			    allocator, create, &alloc_info, &native_image, &image.allocation, &info));
+			main_retry_result =
+			    vmaCreateImage(allocator, create, &alloc_info, &native_image, &image.allocation, &info);
+			result = static_cast<vk::Result>(main_retry_result);
 		}
 		if (result != vk::Result::eSuccess && spill_allocator != nullptr) {
-			const uint32_t          non_device_local_types = NonDeviceLocalMemoryTypes();
+			host_fallback_types = NonDeviceLocalMemoryTypes();
 			VmaAllocationCreateInfo spill_info {};
 			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-			spill_info.memoryTypeBits = non_device_local_types;
-			if (non_device_local_types != 0) {
-				result = static_cast<vk::Result>(vmaCreateImage(
-				    spill_allocator, create, &spill_info, &native_image, &image.allocation, &info));
+			spill_info.memoryTypeBits = host_fallback_types;
+			if (host_fallback_types != 0) {
+				host_fallback_result =
+				    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
+				result = static_cast<vk::Result>(host_fallback_result);
 			}
-			if (non_device_local_types == 0 || result == vk::Result::eErrorFeatureNotPresent) {
+			if (host_fallback_types == 0 || result == vk::Result::eErrorFeatureNotPresent) {
 				if (result == vk::Result::eErrorFeatureNotPresent) {
 					static std::atomic<uint32_t> optimal_fallback_reported {0};
 					if (optimal_fallback_reported.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -559,8 +570,9 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 					}
 				}
 				spill_info.memoryTypeBits = 0;
-				result                    = static_cast<vk::Result>(vmaCreateImage(
-				    spill_allocator, create, &spill_info, &native_image, &image.allocation, &info));
+				unrestricted_fallback_result =
+				    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
+				result = static_cast<vk::Result>(unrestricted_fallback_result);
 			}
 			if (result == vk::Result::eSuccess) {
 				image.spilled = true;
@@ -572,6 +584,19 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			}
 		}
 		if (result != vk::Result::eSuccess) {
+			std::fprintf(
+			    stderr,
+			    "[kyty-image-alloc] failed result=%d allocation=%u extent=%ux%ux%u format=%d type=%d "
+			    "tiling=%d usage=0x%x flags=0x%x mips=%u layers=%u samples=0x%x "
+			    "pressure_spill=%d pressure_spill_types=0x%x main=%d main_retry=%d "
+			    "host_fallback=%d host_fallback_types=0x%x unrestricted_fallback=%d unattempted=%d\n",
+			    static_cast<int>(result), static_cast<unsigned>(allocation), create->extent.width,
+			    create->extent.height, create->extent.depth, static_cast<int>(create->format),
+			    static_cast<int>(create->imageType), static_cast<int>(create->tiling), create->usage,
+			    create->flags, create->mipLevels, create->arrayLayers, static_cast<unsigned>(create->samples),
+			    static_cast<int>(pressure_spill_result), pressure_spill_types, static_cast<int>(main_result),
+			    static_cast<int>(main_retry_result), static_cast<int>(host_fallback_result), host_fallback_types,
+			    static_cast<int>(unrestricted_fallback_result), static_cast<int>(VK_RESULT_MAX_ENUM));
 			image.image = native_image;
 			LogMemoryBudget();
 			return false;
