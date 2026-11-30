@@ -322,6 +322,54 @@ Pass `--graphics-bundle ASSET` to also write `graphics-passes.json` from a suppo
 
 The headless driver tool limits simultaneous Vulkan compute requests with `precache driver --jobs N`. It accepts one to six driver slots and reserves two extra manifest workers for smaller jobs. The `compute_lookup` and `compute_create` timing rows show accumulated time waiting for a driver slot and time inside Vulkan. The `compute_driver_peak` line reports peak simultaneous Vulkan compute calls. Create calls can reuse driver-internal data.
 
+On Windows, build the standalone tool from a Release build configured with the combined Kyty backend (`ANYPS5_KYTY_DLL=OFF`). Put the matching `.code` and `.shared.kpm` or `.kpm` files in the runtime's `_PipelineCache` directory, then open the preparation window:
+
+```powershell
+cmake --build build-windows --target kyty_precache
+python tools/precache/precook_gui.py --work 'C:\path\to\runtime'
+```
+
+Click **Prepare shaders** to start. The window defaults to six manifest workers and four concurrent compute pipeline calls. Use **Stop and save** to finish work already in flight and save the partial shader and Vulkan caches. Start the title from the same runtime directory with the same GPU and shader-affecting settings to reuse the results.
+
+#### Windows recook loop
+
+Use a matching title version, renderer build, and Vulkan device profile for the cook and the replay. Keep a copy of the starting split recipe inputs and the title's save. Restore a working copy of the save for each replay.
+
+1. Prepare portable inputs from your own local assets with `precache inventory` and `precache prepare`. Stage the versioned `.kpm`, `.compute.kpm`, `.graphics.kpm`, `.code` and `.use` under the runtime's `_PipelineCache`. The sidecars can be empty manifests when no estimates are available.
+2. Cook and wait until the GUI reaches 100% with zero failures and the native helper confirms publication of the Vulkan cache. The Windows RTX 4080 test used 16 manifest workers, 12 concurrent driver jobs and a 7,168 MiB helper memory target. Use settings appropriate to the available RAM on other machines.
+3. Relaunch the same route from the frozen save with `KYTY_SHADER_VARIANT_LOG=1`, `KYTY_PIPELINE_COMPILE_AUDIT=1`, and strict startup enabled. Continue through the missing scene so the native manifest records the exact new variants and graphics pipeline dependencies. Preserve the latest matching manifest and stderr log after a graceful close. A lookup-only `compile_required` event is a protected query. Look for a subsequent driver create requiring compilation or an actual shader module build.
+4. Recover the observed delta against the inputs originally staged for that run. The recovery command checks the saved module and pipeline counts against the native log and includes the linked stage dependencies. Keep the sidecars and original exact recipes, then add the verified delta to the next cook. Reuse existing compiled stores locally only if their store stamp and Vulkan device cache identity still match. For a fresh verification, stage the updated portable inputs in an empty cache directory. Keep per-device binaries, shaders, saves, and title-derived inputs local.
+5. Re-cook, relaunch, and audit through the same visible endpoint. Strict Ready before guest entry verifies startup coverage. Verify the replay interval as well, because a program that was already present can request another binding variant later in the scene. Repeat from step 3 if the replay records a fresh actual build.
+
+After discovery, set `$originalInputs` to the saved starting `_PipelineCache`, `$observedCache` to the finalized runtime's `_PipelineCache`, and `$runLog` to its stderr log. Set `$stem` to the title and version filename without its extension and `$nextInputs` to a new directory. `$xxhash` is the shared library built with the tool.
+
+```powershell
+python tools/precache/recover_observed_recipes.py --baseline $originalInputs --observed $observedCache --log $runLog --stem $stem --xxhash $xxhash --output $nextInputs --use observed
+$cache = Join-Path $runtime '_PipelineCache'
+[void](New-Item -ItemType Directory -Path $cache -Force)
+Get-ChildItem -LiteralPath (Join-Path $nextInputs '_PipelineCache') -File |
+    ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $cache }
+```
+
+Apply the staged files only after the title and helper have closed. The recovered directory includes the original portable recipes and newly verified exact recipes. It excludes generated Vulkan binaries and device shader stores.
+
+For the Windows profile used in the integration test:
+
+```powershell
+$env:KYTY_VULKAN_PRECOOK_COMPAT = '1'
+$env:KYTY_MEMORY_BUDGET_MB = '7168'
+$env:KYTY_DISABLE_DEVICE_MEMORY_REPORT = '1'
+$env:KYTY_PRECACHE_REBUILD_VULKAN = '1'
+$env:KYTY_STARTUP_CHECKPOINT_SCOPE = '1'
+$env:KYTY_STARTUP_REQUIRE_READY = '1'
+$env:KYTY_STARTUP_WAIT_SECONDS = '4294967295'
+$env:KYTY_TABLE_XPR = '0'
+$env:__GL_SHADER_DISK_CACHE = '0'
+python tools/precache/precook_gui.py --binary $helper --work $runtime --workers 16 --jobs 12 --log $cookLog --start
+```
+
+Set `$helper` to the standalone Windows helper. The integration test used a separate copy named `eboot.exe` for the NVIDIA application profile. Keep the title's executable in its own runtime. Set `$runtime` to the staged runtime directory and `$cookLog` to a new local log. The test kept the table experiment and implicit NVIDIA disk cache disabled during the matching replay. Run `python tools/kyty_precook_audit.py $runLog --require-zero` on the recorded interval after observing the endpoint.
+
 Set `KYTY_COMPUTE_DISPATCH_ORIGINS=1` during a compile audit to associate a queued or synchronous compute pipeline request with a command packet. The diagnostic records a matching native emitter return address when the title used an AGC dispatch export. An address of zero means the emitter was unobserved. The trace is logged once per pipeline variant. Caller addresses are available with the combined backend.
 
 ```sh
