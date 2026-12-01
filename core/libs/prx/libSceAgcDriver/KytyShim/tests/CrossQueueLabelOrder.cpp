@@ -478,19 +478,43 @@ const char* ProbeRendererShutdown(GraphicContext& graphics) {
 }
 
 const char* ProbeProcessRendererShutdown(GraphicContext& graphics) {
-	RenderContext renderer(graphics);
-	renderer.InitializeGpu(nullptr);
-	auto& gpu = renderer.GetGpu();
-	auto& scheduler = renderer.GetCommandScheduler();
-	CommandProcessor processor(renderer, 0);
-	processor.Reset();
-	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	constexpr uint64_t Page = 0x4000;
+	constexpr uint32_t Value = 0x9fec2a84;
+	void* backing = nullptr;
+	Require(sceKernelMapFlexibleMemory(&backing, Page, 0x03, 0) == 0 && backing != nullptr,
+	        "could not map shutdown readback backing");
+	const auto address = reinterpret_cast<uint64_t>(backing);
 	std::atomic<bool> completed {false};
-	scheduler.DeferHostOperation([&] {
-		completed.store(&renderer.GetGpu() == &gpu && !gpu.IsStopping(), std::memory_order_release);
-	}, true);
-	if (!renderer.ShutdownGpu(true) || !completed.load(std::memory_order_acquire)) {
+	std::atomic<bool> published {false};
+	std::atomic<bool> cancelled {false};
+	bool shutdown = false;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		auto& scheduler = renderer.GetCommandScheduler();
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		scheduler.DeferHostOperation([&] {
+			completed.store(&renderer.GetGpu() == &gpu && !gpu.IsStopping(), std::memory_order_release);
+			published.store(renderer.PublishDeferredBufferReadback(address, &Value, sizeof(Value)),
+			                std::memory_order_release);
+			cancelled.store(!renderer.PublishDeferredBufferReadback(UINT64_MAX, &Value, sizeof(Value)),
+			                std::memory_order_release);
+		}, true);
+		shutdown = renderer.ShutdownGpu(true);
+	}
+	const auto written = *static_cast<const uint32_t*>(backing);
+	Require(sceKernelMunmap(address, Page) == 0, "could not unmap shutdown readback backing");
+	if (!shutdown || !completed.load(std::memory_order_acquire)) {
 		return "the process shutdown did not finish its pending GPU completion before closing the GPU";
+	}
+	if (!published.load(std::memory_order_acquire) || written != Value) {
+		return "the process shutdown did not publish readback to retained guest backing";
+	}
+	if (!cancelled.load(std::memory_order_acquire)) {
+		return "the process shutdown did not cancel readback to unavailable guest backing";
 	}
 	return nullptr;
 }

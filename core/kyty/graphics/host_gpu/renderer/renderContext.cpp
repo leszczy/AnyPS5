@@ -276,6 +276,15 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	return true;
 }
 
+bool RenderContext::PublishDeferredBufferReadback(uint64_t address, const void* data, uint64_t size) noexcept {
+	if (LibKernel::Memory::WriteDeferredReadbackBacking(address, data, size, m_memory_closed)) return true;
+	if (!m_reported_cancelled_readback.exchange(true, std::memory_order_relaxed)) {
+		std::fprintf(stderr, "[kyty] GPU shutdown: cancelled deferred readback to unavailable guest backing (0x%016" PRIx64 ", %" PRIu64 " bytes)\n",
+		             address, size);
+	}
+	return false;
+}
+
 void RenderContext::WriteFromCompletion(void* destination, const void* data,
                                         uint64_t size) noexcept {
 	const auto vaddr = reinterpret_cast<uint64_t>(destination);

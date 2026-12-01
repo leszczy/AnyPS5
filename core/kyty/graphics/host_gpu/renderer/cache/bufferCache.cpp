@@ -364,12 +364,15 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 		written_end   = std::max<uint64_t>(written_end, copy.srcOffset + copy.size);
 	}
 	auto publish = [total_size, copies = std::move(copies),
-	                download = std::move(download)] {
+	                download = std::move(download), resources = m_resources] {
 		download.buffer->Invalidate(download.offset, total_size);
 		for (const auto& copy: copies) {
-			Libs::LibKernel::Memory::WriteBacking(
-			    copy.srcOffset,
-			    download.mapped + (copy.dstOffset - download.offset), copy.size);
+			const auto* data = download.mapped + (copy.dstOffset - download.offset);
+			if (async && resources != nullptr) {
+				(void)resources->PublishDeferredBufferReadback(copy.srcOffset, data, copy.size);
+			} else {
+				Libs::LibKernel::Memory::WriteBacking(copy.srcOffset, data, copy.size);
+			}
 		}
 	};
 	if constexpr (async) {

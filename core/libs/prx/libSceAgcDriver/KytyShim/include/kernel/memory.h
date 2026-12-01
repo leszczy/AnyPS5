@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#include <atomic>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -195,6 +196,8 @@ inline bool TryReadGpuCleanBackingToHost(uint64_t vaddr, void* data, uint64_t si
 	return TryReadGpuCleanBacking(vaddr, data, size);
 }
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
+[[nodiscard]] bool WriteDeferredReadbackBacking(uint64_t vaddr, const void* data, uint64_t size,
+                                                 const std::atomic<bool>& renderer_closing) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t WaitForTransientUnmap(uint64_t fault_vaddr) noexcept;
 [[nodiscard]] bool RetryTransientUnmapFault(uint64_t fault_vaddr, uint64_t window) noexcept;

@@ -79,6 +79,7 @@ public:
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 	void PrepareGpuWrite(const void* destination, uint64_t size) noexcept;
 	void WriteFromCompletion(void* destination, const void* data, uint64_t size) noexcept;
+	[[nodiscard]] bool PublishDeferredBufferReadback(uint64_t address, const void* data, uint64_t size) noexcept;
 	void WriteQwordsFromCompletion(void* destination, const uint64_t* values, uint32_t count,
 	                               uint64_t stride) noexcept;
 	void NoteOperation(uint64_t submit_id, bool after_wait) noexcept {
@@ -177,6 +178,7 @@ private:
 	std::shared_timed_mutex   m_teardown_mutex;
 	std::shared_timed_mutex   m_fault_mutex;
 	std::atomic<bool>         m_memory_closed {false};
+	std::atomic<bool>         m_reported_cancelled_readback {false};
 	std::atomic<bool>         m_faults_closed {false};
 	std::atomic<bool>         m_device_released {false};
 	RangeSet                  m_mapped_ranges;
