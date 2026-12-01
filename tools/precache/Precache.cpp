@@ -338,8 +338,8 @@ int PrecacheMain(int argc, char** argv) {
 		return 3;
 	}
 	const char* rebuild_vulkan = std::getenv("KYTY_PRECACHE_REBUILD_VULKAN");
-	if (rebuild_vulkan != nullptr && std::string_view(rebuild_vulkan) == "1") {
-		graphics.pipeline_cache_lookup_enabled = false;
+	graphics.precache_rebuild_vulkan = rebuild_vulkan != nullptr && std::string_view(rebuild_vulkan) == "1";
+	if (graphics.precache_rebuild_vulkan) {
 		std::fputs("kyty_precache: populating the explicit Vulkan cache through pipeline creation\n", stderr);
 	}
 	if (excluded_device) {

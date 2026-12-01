@@ -150,6 +150,7 @@ struct GuestGpu::SubmitAhead {
 	std::condition_variable_any   ready;
 	std::deque<Request>           requests;
 	bool                          stopped = false;
+	bool                          finished = false;
 	std::jthread                  thread;
 
 	std::atomic<uint64_t>                            submissions {0}, draws {0}, dispatches {0};
@@ -190,12 +191,36 @@ GuestGpu::GuestGpu(RenderContext& renderer)
 	}
 	Scout::Start(renderer);
 	m_submit_ahead         = std::make_unique<SubmitAhead>();
-	m_submit_ahead->thread = std::jthread([this](std::stop_token stop) { SubmitAheadThread(std::move(stop)); });
+	m_submit_ahead->thread = std::jthread([this](std::stop_token stop) {
+		SubmitAheadThread(std::move(stop));
+		{
+			std::lock_guard lock(m_submit_ahead->mutex);
+			m_submit_ahead->finished = true;
+		}
+		m_submit_ahead->ready.notify_all();
+	});
 	m_thread = std::jthread(ThreadRun, this);
 }
 
 GuestGpu::~GuestGpu() {
 	Shutdown();
+}
+
+bool GuestGpu::DrainSubmissionsForShutdown(std::chrono::steady_clock::time_point deadline) {
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		m_accepting_submissions = false;
+#if defined(ANYPS5_KYTY)
+		m_hold.store(false, std::memory_order_release);
+#endif
+		m_work_epoch.fetch_add(1, std::memory_order_release);
+		m_work_available.SignalAll();
+	}
+	RequestSubmitAheadStop();
+	if (!WaitForIdleUntil(deadline)) return false;
+	if (m_submit_ahead == nullptr) return true;
+	std::unique_lock lock(m_submit_ahead->mutex);
+	return m_submit_ahead->ready.wait_until(lock, deadline, [this] { return m_submit_ahead->finished; });
 }
 
 void GuestGpu::Shutdown() {
@@ -962,7 +987,7 @@ void GuestGpu::SubmitAheadThread(std::stop_token stop) {
 	}
 }
 
-void GuestGpu::StopSubmitAhead() {
+void GuestGpu::RequestSubmitAheadStop() {
 	if (m_submit_ahead == nullptr) {
 		return;
 	}
@@ -973,7 +998,11 @@ void GuestGpu::StopSubmitAhead() {
 	}
 	m_submit_ahead->thread.request_stop();
 	m_submit_ahead->ready.notify_all();
-	if (m_submit_ahead->thread.joinable()) {
+}
+
+void GuestGpu::StopSubmitAhead() {
+	RequestSubmitAheadStop();
+	if (m_submit_ahead != nullptr && m_submit_ahead->thread.joinable()) {
 		m_submit_ahead->thread.join();
 	}
 }
@@ -1395,9 +1424,13 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 	if (wait && valid && m_pipeline != nullptr) {
 		label = scheduler.FindPendingLabel(address, bytes);
 		if (label && TestWaitRegMemValue(label->value, reference, mask, function) &&
-		    !buffers.HasGpuDirtyBytes(address, bytes) &&
+		    (label->gpu_ordered || !buffers.HasGpuDirtyBytes(address, bytes)) &&
 		    !HasWaitImage(m_renderer.GetTextureCache(), address, bytes)) {
-			RecordWaitPoint(address, bytes, label->tick);
+			if (label->gpu_ordered) {
+				GetScheduler().RecordLabelWaitBarrier();
+			} else {
+				RecordWaitPoint(address, bytes, label->tick);
+			}
 			Common::FrameProfile::Count(IsAsyncComputeQueue() ? Counter::LabelGpuCompute : Counter::LabelGpuGraphics);
 			if (label->producer == CommandScheduler::LabelProducer::WriteData) {
 				Common::FrameProfile::Count(Counter::LabelGpuWrite);
@@ -1531,7 +1564,9 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 					auto& scheduler = GetScheduler();
 					const auto pending = scheduler.PendingGuestTick(address, bytes);
 					const auto label = scheduler.FindPendingLabel(address, bytes);
-					if ((!label && pending != 0) || m_renderer.GetBufferCache().HasGpuDirtyBytes(address, bytes) ||
+					const bool gpu_ordered = label && label->gpu_ordered;
+					if ((!label && pending != 0) ||
+					    (!gpu_ordered && m_renderer.GetBufferCache().HasGpuDirtyBytes(address, bytes)) ||
 					    HasWaitImage(m_renderer.GetTextureCache(), address, bytes)) {
 						Common::FrameProfile::Count(Counter::CpWaitFallback);
 						if (pending != 0) {
@@ -1540,7 +1575,11 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 							scheduler.PopPendingOperations();
 						}
 					}
-					RecordWaitPoint(address, bytes, label ? label->tick : 0);
+					if (gpu_ordered) {
+						GetScheduler().RecordLabelWaitBarrier();
+					} else {
+						RecordWaitPoint(address, bytes, label ? label->tick : 0);
+					}
 					const auto tick = std::max(label ? label->tick : 0, m_label_write_tick.load(std::memory_order_relaxed));
 					m_label_write_tick.store(tick, std::memory_order_relaxed);
 					m_label_write_recorded.store(sequence, std::memory_order_release);
@@ -1945,7 +1984,7 @@ void CommandProcessor::ExecuteDmaData(bool dst_gds, uint64_t dst_address_or_offs
 
 void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
-	EXIT_IF(!m_accepting);
+	EXIT_IF(!m_accepting || !m_accepting_submissions);
 	if (submission.queue_id == 0 && submission.type == SubmissionType::Commands) {
 		if (Scout::Running()) {
 			submission.scout_sequence = ++m_scout_sequence;
@@ -1964,18 +2003,39 @@ void GuestGpu::NotifyLabelProgress() {
 }
 
 void GuestGpu::WaitForIdle() {
+	(void)WaitForIdleUntil(std::chrono::steady_clock::time_point::max());
+}
+
+bool GuestGpu::WaitForIdleUntil(std::chrono::steady_clock::time_point deadline) {
+	using Clock = std::chrono::steady_clock;
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
+	const bool unlimited = deadline == Clock::time_point::max();
 	uint64_t target = 0;
 	{
 		Common::LockGuard lock(m_queue_mutex);
 		while (m_processing || !m_commands.empty() || m_submission_count != 0) {
-			m_idle.Wait(&m_queue_mutex);
+			if (unlimited) {
+				m_idle.Wait(&m_queue_mutex);
+			} else {
+				const auto now = Clock::now();
+				if (now >= deadline) return false;
+				const auto remaining = std::chrono::ceil<std::chrono::microseconds>(deadline - now).count();
+				m_idle.WaitFor(&m_queue_mutex, static_cast<uint32_t>(std::min<int64_t>(remaining, 100000)));
+			}
 		}
 		target = m_emitted;
 	}
-	if (m_pipelined) {
+	if (!m_pipelined) return true;
+	if (unlimited) {
 		WaitForExecution(target);
+		return true;
 	}
+	while (m_executed.Load() < target) {
+		const auto now = Clock::now();
+		if (now >= deadline) return false;
+		std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(1)));
+	}
+	return true;
 }
 
 void GuestGpu::ThreadRun(void* data) {
@@ -3717,6 +3777,7 @@ constexpr std::array<uint64_t, LabelWaitBuckets - 1> LabelWaitLimitsNs {100'000,
 
 struct LabelOrderStats {
 	std::atomic<uint64_t> around {0};
+	std::atomic<uint64_t> gpu_ordered {0};
 	std::atomic<uint64_t> drains {0};
 	std::atomic<uint64_t> drain_ns {0};
 	std::atomic<int64_t>  last_line {0};
@@ -3772,6 +3833,7 @@ void CommandProcessor::LogLabelSummary() {
 	}
 	const auto take      = [](std::atomic<uint64_t>& value) { return value.exchange(0, std::memory_order_relaxed); };
 	const auto around    = take(stats.around);
+	const auto gpu_ordered = take(stats.gpu_ordered);
 	const auto drains    = take(stats.drains);
 	const auto drain_ns  = take(stats.drain_ns);
 	const auto deferred  = take(stats.deferred);
@@ -3792,21 +3854,21 @@ void CommandProcessor::LogLabelSummary() {
 		addresses = stats.addresses.size();
 		stats.addresses.clear();
 	}
-	if (around + drains == 0) {
+	if (around + gpu_ordered + drains == 0) {
 		return;
 	}
 	::Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-labels] summary of the last {:.0f} s: {} RELEASE_MEM labels on a page the GPU wrote elsewhere deferred "
-	    "behind the pending labels; the execute thread drained the GPU {} times to keep a label in order ({:.3f} s)\n",
-	    static_cast<double>(now - last) / 1e9, around, drains, static_cast<double>(drain_ns) / 1e9));
+	    "behind the pending labels; {} written in GPU order; the execute thread drained the GPU {} times to keep a label in order ({:.3f} s)\n",
+	    static_cast<double>(now - last) / 1e9, around, gpu_ordered, drains, static_cast<double>(drain_ns) / 1e9));
 	const auto reason = [&reasons](LabelOrder::Reason id) { return reasons[static_cast<size_t>(id)]; };
 	::Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-label-drains] summary of the last {:.0f} s: {} RELEASE_MEM labels at {} addresses: {} deferred to the end "
-	    "of a tick, {} written at once, {} written after a drain; drained because: {} not deferable, {} own bytes "
+	    "of a tick, {} written at once, {} written after a drain, {} ordered on GPU; drained because: {} not deferable, {} own bytes "
 	    "GPU-written in the cache, {} around writes off, {} no backing view, {} other; drain waits under "
 	    "0.1/0.25/0.5/1/2/4/8 ms and above: {} ({:.1f} ms, in the same order {:.1f})\n",
-	    static_cast<double>(now - last) / 1e9, deferred + immediate + drains, addresses, deferred, immediate, drains,
-	    reason(LabelOrder::Reason::NotDeferable), reason(LabelOrder::Reason::CacheBytes),
+	    static_cast<double>(now - last) / 1e9, deferred + immediate + drains + gpu_ordered, addresses, deferred,
+	    immediate, drains, gpu_ordered, reason(LabelOrder::Reason::NotDeferable), reason(LabelOrder::Reason::CacheBytes),
 	    reason(LabelOrder::Reason::AroundOff), reason(LabelOrder::Reason::NoBacking),
 	    reason(LabelOrder::Reason::Other), fmt::join(waits, "/"),
 	    static_cast<double>(drain_ns) / 1e6, fmt::join(wait_ms, "/")));
@@ -3906,6 +3968,32 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			if (data_sel == 3) GetScheduler().Flush();
 			return;
 		}
+#if defined(ANYPS5_KYTY)
+		if ((data_sel == 1 || data_sel == 2) && gpu_page && m_labels_around_gpu_writes &&
+		    buffers.HasGpuDirtyBytes(vaddr, size)) {
+			const uint32_t value32 = static_cast<uint32_t>(data);
+			const void*    payload = data_sel == 1 ? static_cast<const void*>(&value32)
+			                                       : static_cast<const void*>(&data);
+			if (buffers.WriteGpuLabel(vaddr, payload, size)) {
+				g_label_stats.gpu_ordered.fetch_add(1, std::memory_order_relaxed);
+				NoteLabelAddress(vaddr);
+				g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
+				GetScheduler().DeferLabelWrite(
+				    [this, publication] {
+					    g_deferred_labels.fetch_sub(1, std::memory_order_release);
+					    if (publication) {
+						    publication->store(true, std::memory_order_release);
+						    m_pipeline->NotifyLabelProgress();
+					    }
+				    },
+				    vaddr, size, data, CommandScheduler::LabelProducer::ReleaseMem, true);
+				if (interrupt) {
+					DeferEopInterrupt(interrupt_context_id);
+				}
+				return;
+			}
+		}
+#endif
 		auto&      scheduler = GetScheduler();
 		const auto tick      = scheduler.CurrentTick();
 #if defined(ANYPS5_KYTY)

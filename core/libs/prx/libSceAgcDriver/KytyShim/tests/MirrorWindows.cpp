@@ -4,10 +4,13 @@
 #include "common/threads.h"
 #include "gpu_tiler_shaders/buffer_scatter_spv.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
+#include "graphics/host_gpu/renderer/hostCopyQueue.h"
+#include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -25,10 +28,16 @@
 #include <cstring>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <stdexcept>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -1112,6 +1121,39 @@ const char* CheckCut(GraphicContext& graphics, uint64_t address) {
 	return failure;
 }
 
+const char* CheckDisabledRayTracingPreparation(GraphicContext& graphics, uint64_t address) {
+	const auto ray_query = std::exchange(graphics.ray_query_enabled, false);
+	const auto native_ray = std::exchange(graphics.native_ray_tracing_enabled, false);
+	RenderContext renderer(graphics);
+	graphics.ray_query_enabled = ray_query;
+	graphics.native_ray_tracing_enabled = native_ray;
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto& cache = renderer.GetBufferCache();
+	auto& mirror = *cache.GetGuestMirror();
+	constexpr auto Bytes = GuestHostView::PageSize;
+	if (!renderer.MapMemory(address, Bytes)) return "could not admit the disabled ray tracing fixture";
+	cache.ForgetGuestMemory(address, Bytes);
+	const auto check = [&]() -> const char* {
+		const auto before = mirror.BoundBytes();
+		if (mirror.Requested(address, Bytes)) return "the disabled ray tracing fixture began with requested mirror memory";
+		if (renderer.GetRayTracing()->Prepare(address, 0) != 0) return "disabled ray tracing returned a device address";
+		if (mirror.Requested(address, Bytes) || mirror.BoundBytes() != before) return "disabled ray tracing requested mirror memory";
+		renderer.PrepareBda(false, true);
+		if (!mirror.Requested(address, Bytes)) return "the explicit full BDA preparation did not request mirror memory";
+		Finish(scheduler);
+		if (!Bound(mirror, address, Bytes) || mirror.BoundBytes() <= before) return "the explicit full BDA preparation did not bind mirror memory";
+		return nullptr;
+	};
+	const auto* failure = check();
+	renderer.UnmapMemory(address, Bytes);
+	Finish(scheduler);
+	if (failure == nullptr) std::printf("%s: disabled ray tracing left the mirror untouched\n", Name);
+	return failure;
+}
+
 const char* CheckRemap(GraphicContext& graphics, uint64_t address) {
 	constexpr uint64_t Page  = GuestHostView::PageSize;
 	constexpr uint64_t Bytes = 4 * Page;
@@ -1216,6 +1258,476 @@ uint64_t ShmemBytes() {
 	std::fclose(status);
 	return bytes;
 }
+
+#ifdef _WIN32
+constexpr uint64_t WindowsSparseMiB = 1024 * 1024;
+constexpr uint64_t WindowsSparseAddress = 960 * GuestMirror::GiB - 512 * WindowsSparseMiB;
+
+bool MapWindowsDirectFixture(uint64_t address, uint64_t bytes, int64_t physical) {
+	void* guest = reinterpret_cast<void*>(address);
+	return sceKernelMapDirectMemory(&guest, bytes, CpuReadWrite, 0x10, physical, 0) == 0 &&
+	       reinterpret_cast<uint64_t>(guest) == address;
+}
+
+const uint8_t* WindowsDirectFixtureBacking(uint64_t address, uint64_t bytes) {
+	std::vector<std::pair<const uint8_t*, uint64_t>> pieces;
+	if (!Libs::LibKernel::Memory::TryGetBackingPieces(address, bytes, pieces) || pieces.size() != 1 || pieces[0].second != bytes) {
+		return nullptr;
+	}
+	return pieces[0].first;
+}
+
+bool ReadWindowsSparseWord(AddressReader& reader, CommandScheduler& scheduler, uint64_t device, uint64_t expected) {
+	if (device == 0) return false;
+	reader.Record(scheduler, device, sizeof(uint64_t));
+	Finish(scheduler);
+	return std::memcmp(reader.Words(sizeof(uint64_t)).data(), &expected, sizeof(uint64_t)) == 0;
+}
+
+const char* CheckWindowsSparseDirectFallback(GraphicContext& graphics, uint64_t address) {
+	using namespace Libs::LibKernel::Memory;
+	constexpr uint64_t Bytes = 2 * GuestHostView::PageSize;
+	constexpr uint64_t Value = 0x798dd2a4f111b335;
+	const auto* host = WindowsDirectFixtureBacking(address, Bytes);
+	WindowsSparseDirectShadow shadow {};
+	if (host == nullptr || QueryWindowsSparseDirectShadow(host, Bytes, GuestHostView::JoinBytes, shadow)) {
+		return "a flexible guest mapping was reported as sparse direct backing";
+	}
+	*reinterpret_cast<uint64_t*>(address) = Value;
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	const auto* view = renderer.GetBufferCache().GetGuestHostView();
+	if (view == nullptr || !view->Enabled() || !renderer.MapMemory(address, Bytes)) return "could not admit the Windows fallback fixture";
+	renderer.PrepareBda(false, false);
+	AddressReader reader(graphics, scheduler, sizeof(uint64_t));
+	const auto totals = view->Totals();
+	const bool whole = totals.bytes == Bytes && totals.holes == 0 &&
+	                   ReadWindowsSparseWord(reader, scheduler, view->Lookup(address), Value);
+	renderer.UnmapMemory(address, Bytes);
+	Finish(scheduler);
+	if (whole) std::printf("%s: Windows sparse direct flexible fallback passed\n", Name);
+	return whole ? nullptr : "unknown Windows backing did not keep the stock whole import and data";
+}
+
+const char* CheckWindowsSparseDirectRetirement(GraphicContext& graphics) {
+	constexpr uint64_t Address = WindowsSparseAddress;
+	constexpr uint64_t Bytes = 2 * GuestHostView::PieceBytes;
+	constexpr uint64_t Alignment = 0x10000;
+	constexpr uint64_t Old = 0x503283aa7126b94a;
+	constexpr uint64_t New = 0xd836333a0d24bf52;
+	const auto limit = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+	int64_t first = 0;
+	int64_t second = 0;
+	if (sceKernelAllocateDirectMemory(limit - 4 * Bytes, limit, Bytes, Alignment, 0, &first) != 0) {
+		return "could not allocate the old Windows sparse backing";
+	}
+	if (sceKernelAllocateDirectMemory(limit - 4 * Bytes, limit, Bytes, Alignment, 0, &second) != 0) {
+		sceKernelReleaseDirectMemory(first, Bytes);
+		return "could not allocate the replacement Windows sparse backing";
+	}
+	bool first_allocated = true;
+	bool guest_mapped = false;
+	const auto verify = [&]() -> const char* {
+		RenderContext renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		const auto* view = renderer.GetBufferCache().GetGuestHostView();
+		if (view == nullptr || !view->Enabled()) return "the Windows retirement fixture requires host imports";
+		if (!MapWindowsDirectFixture(Address, Bytes, first)) return "could not map the old Windows sparse backing";
+		guest_mapped = true;
+		auto* const value = reinterpret_cast<uint64_t*>(Address);
+		*value = Old;
+		if (!FlushViewOfFile(value, Alignment) || !renderer.MapMemory(Address, Bytes)) return "could not admit the old Windows sparse backing";
+		renderer.PrepareBda(false, false);
+		AddressReader reader(graphics, scheduler, sizeof(uint64_t));
+		const auto before = view->Totals();
+		const auto old = view->Lookup(Address);
+		if (old == 0 || before.holes == 0) return "the old Windows sparse backing was not segmented";
+		reader.Record(scheduler, old, sizeof(uint64_t));
+		renderer.UnmapMemory(Address, Bytes);
+		const auto remapping = [&]() -> const char* {
+			if (view->Totals().retiring <= before.retiring || view->Lookup(Address) != 0) return "the queued Windows import was not retired";
+			if (sceKernelMunmap(Address, Bytes) != 0) return "could not unmap the old Windows sparse backing";
+			guest_mapped = false;
+			if (sceKernelReleaseDirectMemory(first, Bytes) != 0) return "could not release the retired Windows physical backing";
+			first_allocated = false;
+			if (!MapWindowsDirectFixture(Address, Bytes, second)) return "could not reuse the Windows guest address";
+			guest_mapped = true;
+			if (*value != 0) return "the new Windows backing at the same address was not zeroed";
+			*value = New;
+			if (!FlushViewOfFile(value, Alignment) || !renderer.MapMemory(Address, Bytes)) return "could not admit the replacement Windows backing";
+			renderer.PrepareBda(false, false);
+			return nullptr;
+		};
+		const auto* failure = remapping();
+		Finish(scheduler);
+		if (failure == nullptr && std::memcmp(reader.Words(sizeof(uint64_t)).data(), &Old, sizeof(Old)) != 0) {
+			failure = "the queued GPU read observed the replacement Windows backing";
+		}
+		if (failure == nullptr && !ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address), New)) {
+			failure = "the GPU did not see the replacement Windows backing";
+		}
+		renderer.UnmapMemory(Address, Bytes);
+		Finish(scheduler);
+		renderer.PrepareBda(false, false);
+		if (failure == nullptr && view->Totals().retiring != 0) return "the old Windows imports were not reaped";
+		return failure;
+	};
+	const auto* failure = verify();
+	const int unmapped = guest_mapped ? sceKernelMunmap(Address, Bytes) : 0;
+	const int first_release = first_allocated ? sceKernelReleaseDirectMemory(first, Bytes) : 0;
+	const int second_release = sceKernelReleaseDirectMemory(second, Bytes);
+	if (failure == nullptr && (unmapped != 0 || first_release != 0 || second_release != 0)) return "could not release the Windows retirement fixture";
+	if (failure == nullptr) std::printf("%s: Windows sparse direct same-address retirement passed\n", Name);
+	return failure;
+}
+
+const char* CheckWindowsSparseDirectImport(GraphicContext& graphics, bool segmented) {
+	using namespace Libs::LibKernel::Memory;
+	constexpr uint64_t Piece = GuestHostView::PieceBytes;
+	constexpr uint64_t Bytes = 5 * Piece;
+	constexpr uint64_t PhysicalBytes = Bytes + WindowsSparseMiB;
+	constexpr uint64_t FileOffset = WindowsSparseMiB;
+	constexpr uint64_t Address = WindowsSparseAddress;
+	constexpr uint64_t Late = 2 * Piece;
+	constexpr uint64_t Unknown = 3 * Piece;
+	constexpr uint64_t Untouched = Piece;
+	constexpr uint64_t Last = Bytes - sizeof(uint64_t);
+	constexpr uint64_t FirstValue = 0x125e20271dc7efe1;
+	constexpr uint64_t LastValue = 0x9546b28be97628cd;
+	constexpr uint64_t LateValue = 0x66cf40a19c8e56ca;
+	constexpr uint64_t UnknownValue = 0x8c7c1890b1922513;
+	const auto limit = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+	int64_t physical = 0;
+	if (sceKernelAllocateDirectMemory(limit - 2 * PhysicalBytes, limit, PhysicalBytes, 0x10000, 0, &physical) != 0) {
+		return "could not allocate the Windows sparse direct fixture";
+	}
+	if (!MapWindowsDirectFixture(Address, Bytes, physical + FileOffset)) {
+		sceKernelReleaseDirectMemory(physical, PhysicalBytes);
+		return "could not map the Windows sparse direct fixture";
+	}
+	const auto verify = [&]() -> const char* {
+		auto* const guest = reinterpret_cast<void*>(Address);
+		const auto word = [&](uint64_t offset) -> uint64_t& { return *reinterpret_cast<uint64_t*>(Address + offset); };
+		if (word(0) != 0 || word(Last) != 0) return "the new Windows direct view did not start zeroed";
+		word(0) = FirstValue;
+		word(Last) = LastValue;
+		if (!FlushViewOfFile(guest, Bytes)) return "could not flush the Windows sparse direct fixture";
+		const auto* host = WindowsDirectFixtureBacking(Address, Bytes);
+		WindowsSparseDirectShadow shadow {};
+		if (host == nullptr || !QueryWindowsSparseDirectShadow(host, Bytes, GuestHostView::JoinBytes, shadow) ||
+		    shadow.candidate_runs != 2 || shadow.candidate_bytes >= Bytes / 2) {
+			return "the Windows sparse direct fixture did not find two allocated edges";
+		}
+		const auto* prefix = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(host) - GuestHostView::PageSize);
+		if (QueryWindowsSparseDirectShadow(prefix, GuestHostView::PageSize, GuestHostView::JoinBytes, shadow) ||
+		    QueryWindowsSparseDirectShadow(host, Bytes + GuestHostView::PageSize, GuestHostView::JoinBytes, shadow)) {
+			return "the Windows sparse direct fixture reported coverage beyond the opened span";
+		}
+		RenderContext renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		auto& cache = renderer.GetBufferCache();
+		const auto* view = cache.GetGuestHostView();
+		if (view == nullptr || !view->Enabled() || !renderer.MapMemory(Address, Bytes)) return "could not admit the Windows sparse direct fixture";
+		renderer.PrepareBda(false, false);
+		AddressReader reader(graphics, scheduler, sizeof(uint64_t));
+		auto* mirror = cache.GetGuestMirror();
+		const auto reads = [&](uint64_t offset, uint64_t expected) {
+			const auto guest_address = Address + offset;
+			if (const auto imported = view->Lookup(guest_address); imported != 0) {
+				return ReadWindowsSparseWord(reader, scheduler, imported, expected);
+			}
+			if (!mirror->Requested(guest_address, sizeof(uint64_t))) return false;
+			const auto device = mirror->DeviceAddress() + mirror->Offset(guest_address);
+			const bool matched = ReadWindowsSparseWord(reader, scheduler, device, expected);
+			return Bound(*mirror, guest_address, sizeof(uint64_t)) && matched;
+		};
+		const auto verify_import = [&]() -> const char* {
+			const auto totals = view->Totals();
+			const auto target_bytes = segmented ? 2 * Piece : Bytes;
+			if (totals.bytes != target_bytes || totals.pending != Bytes - target_bytes ||
+			    (view->Lookup(Address + Untouched) == 0) != segmented) return "the Windows import did not match its expected piece coverage";
+			if (!ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address), FirstValue) ||
+			    !ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address + Last), LastValue)) return "the GPU did not read the Windows sparse imported edges";
+			if (!segmented && !ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address + Late), 0)) return "the whole import did not read a zero hole";
+			if (word(Late) != 0 || word(Unknown) != 0) return "a Windows direct hole did not start zeroed";
+			word(Late) = LateValue;
+			const auto generation = view->Generation();
+			cache.RequestUnimportedRange(Address + Late, sizeof(uint64_t));
+			const std::array spans {std::pair {Address + Late, Address + Late + sizeof(uint64_t)}};
+			cache.SynchronizeBuffersInSpans(spans);
+			renderer.PrepareBda(false, false);
+			if (!reads(Late, LateValue)) return "explicit GPU read reach missed a late unflushed CPU write";
+			if (segmented) {
+				if (view->Lookup(Address + Late) != 0 || view->Generation() == generation || view->Totals().bytes != target_bytes ||
+				    view->Totals().pending != totals.pending - Piece) return "explicit GPU read reach did not advance past one deferred Windows piece";
+				if (view->Lookup(Address + Untouched) != 0 || mirror->Requested(Address + Untouched, sizeof(uint64_t))) {
+					return "explicit GPU read reach claimed an unrelated hole";
+				}
+			}
+			word(Unknown) = UnknownValue;
+			const auto before_unknown = view->Generation();
+			renderer.PrepareBda(false, true);
+			if (segmented && (view->Generation() == before_unknown || view->Totals().pending != 0 || view->Totals().bytes != target_bytes)) {
+				return "unknown GPU read reach did not drain the remaining deferred Windows pieces";
+			}
+			if (!reads(Unknown, UnknownValue) ||
+			    !reads(Untouched, 0)) return "unknown GPU read reach missed a late unflushed CPU write or an untouched hole";
+			return nullptr;
+		};
+		const auto* failure = verify_import();
+		renderer.UnmapMemory(Address, Bytes);
+		Finish(scheduler);
+		if (failure == nullptr && view->Totals().pending != 0) return "unmapping the Windows direct span kept its holes";
+		if (failure == nullptr) std::printf("%s: Windows sparse direct %s GPU reads passed\n", Name, segmented ? "segmented" : "whole import");
+		return failure;
+	};
+	const auto* failure = verify();
+	const int unmapped = sceKernelMunmap(Address, Bytes);
+	const int released = sceKernelReleaseDirectMemory(physical, PhysicalBytes);
+	if (failure == nullptr && (unmapped != 0 || released != 0)) return "could not release the Windows sparse direct fixture";
+	return failure;
+}
+
+bool ReadWindowsSparseMemorySample(const char* stage, const GuestHostView& view, const GuestMirror& mirror) {
+	PROCESS_MEMORY_COUNTERS_EX process {};
+	PERFORMANCE_INFORMATION system {};
+	if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process), sizeof(process)) ||
+	    !GetPerformanceInfo(&system, sizeof(system))) return false;
+	const auto totals = view.Totals();
+	const auto as_number = [](uint64_t number) { return static_cast<unsigned long long>(number); };
+	std::printf("windows_sparse_import stage=%s working_set=%llu private_bytes=%llu system_commit=%llu imported_bytes=%llu imports=%llu pending_bytes=%llu peak_working_set=%llu mirror_bound_bytes=%llu mirror_host_chunks=%llu physical_available=%llu\n",
+	            stage, as_number(process.WorkingSetSize), as_number(process.PrivateUsage),
+	            as_number(uint64_t {system.CommitTotal} * system.PageSize), as_number(totals.bytes), as_number(totals.imports),
+	            as_number(totals.pending), as_number(process.PeakWorkingSetSize), as_number(mirror.BoundBytes()), as_number(mirror.HostChunks()),
+		as_number(uint64_t {system.PhysicalAvailable} * system.PageSize));
+	return true;
+}
+
+bool CountWindowsSparseResidentPages(const uint8_t* address, uint64_t bytes, uint64_t page, uint64_t& resident) {
+	std::array<PSAPI_WORKING_SET_EX_INFORMATION, 1024> entries;
+	resident = 0;
+	for (uint64_t offset = 0; offset < bytes;) {
+		const auto count = std::min<uint64_t>(entries.size(), (bytes - offset + page - 1) / page);
+		for (uint64_t i = 0; i < count; ++i) {
+			entries[i] = {.VirtualAddress = const_cast<uint8_t*>(address + offset + i * page)};
+		}
+		if (!K32QueryWorkingSetEx(GetCurrentProcess(), entries.data(), static_cast<DWORD>(count * sizeof(entries[0])))) return false;
+		for (uint64_t i = 0; i < count; ++i) resident += entries[i].VirtualAttributes.Valid != 0;
+		offset += count * page;
+	}
+	return true;
+}
+
+const char* RunWindowsSparseDirectBenchmarkOnThread(GraphicContext& graphics, RenderContext& renderer, std::string_view mode,
+						   std::string_view benchmark, bool queued) {
+	const bool segmented = mode != "observe";
+	using namespace Libs::LibKernel::Memory;
+	constexpr uint64_t Bytes = 256 * WindowsSparseMiB;
+	constexpr uint64_t Runs = 32;
+	constexpr uint64_t RunBytes = 256 * 1024;
+	constexpr uint64_t Piece = GuestHostView::PieceBytes;
+	constexpr uint64_t Address = WindowsSparseAddress;
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto& cache = renderer.GetBufferCache();
+	const auto* view = cache.GetGuestHostView();
+	auto* mirror = cache.GetGuestMirror();
+	if (view == nullptr || !view->Enabled() || mirror == nullptr) return "the Windows benchmark requires host imports and a mirror";
+	AddressReader reader(graphics, scheduler, sizeof(uint64_t));
+	if (!ReadWindowsSparseMemorySample("ready", *view, *mirror)) return "could not measure baseline Windows memory";
+	const auto limit = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+	int64_t physical = 0;
+	if (sceKernelAllocateDirectMemory(limit - 2 * Bytes, limit, Bytes, 0x10000, 0, &physical) != 0) return "could not allocate the Windows benchmark span";
+	if (!MapWindowsDirectFixture(Address, Bytes, physical)) {
+		sceKernelReleaseDirectMemory(physical, Bytes);
+		return "could not map the Windows benchmark span";
+	}
+	const auto offset = [&](uint64_t run) { return run * (Piece / Runs); };
+	bool mapped = false;
+	const auto verify = [&]() -> const char* {
+		for (uint64_t i = 0; i < Runs; ++i) std::memset(reinterpret_cast<void*>(Address + offset(i)), static_cast<int>(i + 1), RunBytes);
+		if (!FlushViewOfFile(reinterpret_cast<void*>(Address), Bytes)) return "could not flush the Windows benchmark ranges";
+		const auto* host = WindowsDirectFixtureBacking(Address, Bytes);
+		WindowsSparseDirectShadow shadow {};
+		if (host == nullptr || !QueryWindowsSparseDirectShadow(host, Bytes, GuestHostView::JoinBytes, shadow) ||
+		    shadow.candidate_runs != Runs || shadow.candidate_bytes != Runs * RunBytes) return "the Windows benchmark span has unexpected file extents";
+		if (!ReadWindowsSparseMemorySample("mapped", *view, *mirror)) return "could not measure mapped Windows memory";
+		if (!renderer.MapMemory(Address, Bytes)) return "could not admit the Windows benchmark span";
+		mapped = true;
+		renderer.PrepareBda(false, false);
+		Finish(scheduler);
+		if (!ReadWindowsSparseMemorySample("imported", *view, *mirror)) return "could not measure imported Windows memory";
+		const auto expected_bytes = segmented ? Piece : Bytes;
+		if (view->Totals().bytes != expected_bytes || view->Totals().pending != Bytes - expected_bytes) return "the Windows benchmark span has unexpected import coverage";
+		for (uint64_t i = 0; i < Runs; ++i) {
+			const uint64_t expected = (i + 1) * UINT64_C(0x0101010101010101);
+			if (!ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address + offset(i)), expected)) return "GPU readback differs in the Windows benchmark span";
+		}
+		if (!ReadWindowsSparseMemorySample("readback", *view, *mirror)) return "could not measure Windows memory after readback";
+		if (benchmark == "1") return nullptr;
+		const bool shader_reach = benchmark == "post-unknown-shader";
+		const auto prepare = [&](bool bounded) {
+			if (!shader_reach) {
+				renderer.PrepareBda(false, true);
+				return;
+			}
+			ShaderModule module;
+			module.info.shader_hash = UINT64_C(0x0123456789abcdef);
+			module.info.stage = ShaderType::Pixel;
+			module.info.info.uses_dma = true;
+			module.info.info.dma_bounded = bounded;
+			ShaderRecompiler::IR::ResourceSnapshot resources;
+			if (bounded) {
+				constexpr auto BoundedAddress = Address + GuestHostView::PageSize;
+				resources.user_data = {static_cast<uint32_t>(BoundedAddress), static_cast<uint32_t>(BoundedAddress >> 32u)};
+				module.info.info.dma_windows.push_back({.base_register = 0, .first = 0, .last = sizeof(uint64_t)});
+			}
+			const ShaderStageRuntime stage {&module, &resources};
+			const ShaderStageRuntime* stages[] {&stage};
+			renderer.PrepareShaderBda(stages, false);
+		};
+		if (shader_reach) {
+			prepare(true);
+			if (view->Totals().pending != Bytes - expected_bytes || mirror->Requested(Address + Piece, sizeof(uint64_t))) {
+				return "the bounded shader requested unknown Windows mirror coverage";
+			}
+			std::printf("windows_sparse_bda_probe bounded=1\n");
+		}
+		const auto staging = cache.GetUtilityBuffer(MemoryUsage::Upload).Mapped();
+		SYSTEM_INFO info {};
+		GetSystemInfo(&info);
+		const auto* secondary = host + Piece;
+		const auto residency = [&](const char* stage) {
+			uint64_t secondary_pages = 0;
+			uint64_t staging_pages = 0;
+			if (!CountWindowsSparseResidentPages(secondary, Bytes - Piece, info.dwPageSize, secondary_pages) ||
+			    !CountWindowsSparseResidentPages(staging.data(), staging.size(), info.dwPageSize, staging_pages)) return false;
+			std::printf("windows_sparse_residency stage=%s page_bytes=%lu secondary_valid_pages=%llu staging_valid_pages=%llu staging_bytes=%llu\n",
+			            stage, static_cast<unsigned long>(info.dwPageSize), static_cast<unsigned long long>(secondary_pages),
+			            static_cast<unsigned long long>(staging_pages), static_cast<unsigned long long>(staging.size()));
+			return true;
+		};
+		constexpr uint64_t LateFirst = 2 * Piece + GuestHostView::PageSize;
+		constexpr uint64_t LateSecond = LateFirst + 11 * WindowsSparseMiB;
+		constexpr uint64_t FirstValue = 0xd47f2e3cb83f04a9;
+		constexpr uint64_t SecondValue = 0x84c512d7095bb263;
+		*reinterpret_cast<uint64_t*>(Address + LateFirst) = FirstValue;
+		*reinterpret_cast<uint64_t*>(Address + LateSecond) = SecondValue;
+		if (!ReadWindowsSparseMemorySample("before_unknown", *view, *mirror) || !residency("before_unknown")) {
+			return "could not measure Windows memory before unknown reach";
+		}
+		auto* copies = scheduler.HostCopies();
+		const auto jobs_before = queued ? copies->Published() : 0;
+		prepare(false);
+		if (!ReadWindowsSparseMemorySample("cpu_prepared", *view, *mirror)) return "could not measure CPU-prepared Windows memory";
+		if (!queued) {
+			mirror->Flush();
+			mirror->WaitIdle();
+			if (!ReadWindowsSparseMemorySample("mirror_bound", *view, *mirror)) return "could not measure Windows memory after mirror binding";
+		}
+		Finish(scheduler);
+		mirror->WaitIdle();
+		if (queued) {
+			const auto published = copies->Published();
+			const auto completed = copies->Completed();
+			if (published <= jobs_before || completed < published) return "the Windows GPU worker did not complete queued host copies";
+			std::printf("windows_sparse_pipeline gpu_thread=1 queued_jobs=%llu completed_jobs=%llu\n",
+			            static_cast<unsigned long long>(published - jobs_before), static_cast<unsigned long long>(completed - jobs_before));
+		}
+		if (!ReadWindowsSparseMemorySample("unknown_synced", *view, *mirror)) return "could not measure Windows memory after unknown reach";
+		const auto after = view->Totals();
+		if (after.pending != 0 || after.bytes != expected_bytes || (segmented && mirror->BoundBytes() < Bytes - Piece)) {
+			return "the Windows benchmark did not provision the deferred range at unknown reach";
+		}
+		const std::array<std::pair<uint64_t, uint64_t>, 4> fallback_words {
+		    std::pair {LateFirst, FirstValue}, std::pair {LateSecond, SecondValue},
+		    std::pair {Piece + GuestHostView::PageSize, uint64_t {0}}, std::pair {Bytes - sizeof(uint64_t), uint64_t {0}}};
+		const auto verify_fallback = [&]() -> const char* {
+			for (const auto& [at, expected]: fallback_words) {
+				const auto guest = Address + at;
+				const auto imported = view->Lookup(guest);
+				if ((imported == 0) != segmented || (segmented && !mirror->Ready(guest, sizeof(uint64_t)))) {
+					return "the Windows benchmark resolved a deferred word through the wrong range";
+				}
+				const auto device = segmented ? mirror->DeviceAddress() + mirror->Offset(guest) : imported;
+				if (!ReadWindowsSparseWord(reader, scheduler, device, expected)) return "GPU fallback readback differs after unknown Windows reach";
+			}
+			if (!ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address), UINT64_C(0x0101010101010101))) {
+				return "the original Windows import changed after unknown reach";
+			}
+			return nullptr;
+		};
+		if (const auto* failure = verify_fallback()) return failure;
+		if (shader_reach) {
+			const auto before = mirror->BoundBytes();
+			prepare(false);
+			Finish(scheduler);
+			if (mirror->BoundBytes() != before) return "repeated unbounded shader reach changed Windows mirror coverage";
+			std::printf("windows_sparse_bda_probe repeated=1\n");
+		}
+		if (!ReadWindowsSparseMemorySample("unknown_readback", *view, *mirror)) return "could not measure Windows memory after fallback readback";
+		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		if (!ReadWindowsSparseMemorySample("unknown_settled", *view, *mirror) || !residency("unknown_settled")) {
+			return "could not measure settled Windows fallback memory";
+		}
+		if (mode != "1") return nullptr;
+		const auto trim = VirtualUnlock(const_cast<uint8_t*>(secondary), Bytes - Piece) ? ERROR_SUCCESS : GetLastError();
+		std::printf("windows_sparse_secondary_trim status=%lu\n", static_cast<unsigned long>(trim));
+		if (trim != ERROR_SUCCESS && trim != ERROR_NOT_LOCKED) return "could not trim the Windows fallback secondary view";
+		if (!ReadWindowsSparseMemorySample("secondary_trimmed", *view, *mirror) || !residency("secondary_trimmed")) {
+			return "could not measure the trimmed Windows secondary view";
+		}
+		if (const auto* failure = verify_fallback()) return failure;
+		if (!ReadWindowsSparseMemorySample("secondary_trimmed_readback", *view, *mirror)) return "could not measure Windows memory after trim readback";
+		const auto* secondary_word = reinterpret_cast<const volatile uint64_t*>(host + LateFirst);
+		if (*secondary_word != FirstValue) return "a CPU read through the trimmed Windows secondary view lost its original value";
+		constexpr uint64_t AliasValue = 0x1623bcaa2a38d5ef;
+		*reinterpret_cast<volatile uint64_t*>(Address + LateFirst) = AliasValue;
+		if (*secondary_word != AliasValue) return "a new CPU write did not reach the trimmed Windows secondary view";
+		std::printf("windows_sparse_secondary_alias_cpu verified=1\n");
+		return nullptr;
+	};
+	const auto* failure = verify();
+	if (mapped) {
+		renderer.UnmapMemory(Address, Bytes);
+		Finish(scheduler);
+		renderer.PrepareBda(false, false);
+	}
+	const int unmapped = sceKernelMunmap(Address, Bytes);
+	const int released = sceKernelReleaseDirectMemory(physical, Bytes);
+	if (failure == nullptr && (unmapped != 0 || released != 0)) return "could not release the Windows benchmark span";
+	return failure;
+}
+
+const char* RunWindowsSparseDirectBenchmark(GraphicContext& graphics, std::string_view mode, std::string_view benchmark, bool queued) {
+	RenderContext renderer(graphics);
+	if (!queued) return RunWindowsSparseDirectBenchmarkOnThread(graphics, renderer, mode, benchmark, false);
+	if (mode != "transient") return "the Windows queued benchmark requires transient sparse direct mode";
+	renderer.InitializeGpu(nullptr);
+	const char* failure = nullptr;
+	renderer.GetGpu().SendCommandSync([&] {
+		if (!GuestGpu::IsGpuThread() || renderer.GetCommandScheduler().HostCopies() == nullptr ||
+		    !renderer.GetBufferCache().GetUtilityBuffer(MemoryUsage::Upload).IsCoherent()) {
+			failure = "the Windows queued benchmark requires a GPU worker and coherent deferred host copies";
+			return;
+		}
+		failure = RunWindowsSparseDirectBenchmarkOnThread(graphics, renderer, mode, benchmark, true);
+	});
+	renderer.ShutdownGpu();
+	return failure;
+}
+#endif
 
 const char* CheckSparseImport(GraphicContext& graphics) {
 #ifdef _WIN32
@@ -1393,6 +1905,23 @@ extern "C" int RunKytyMirrorWindowsTest() {
 		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", Name);
 		return 1;
 	}
+#ifdef _WIN32
+	const auto* mode_value = std::getenv("ANYPS5_WINDOWS_SPARSE_DIRECT_SHADOW");
+	const std::string_view mode = mode_value == nullptr ? "" : mode_value;
+	const bool segmented = mode == "1" || mode == "transient";
+	const auto* benchmark_value = std::getenv("ANYPS5_TEST_WINDOWS_SPARSE_DIRECT_BENCHMARK");
+	const std::string_view benchmark = benchmark_value == nullptr ? "" : benchmark_value;
+	if (benchmark == "1" || benchmark == "post-unknown" || benchmark == "post-unknown-pipeline" || benchmark == "post-unknown-shader") {
+		const auto* failure = segmented || mode == "observe" ? RunWindowsSparseDirectBenchmark(graphics, mode, benchmark, benchmark == "post-unknown-pipeline") :
+		                      "the Windows benchmark requires observe, 1, or transient sparse direct mode";
+		if (failure != nullptr) {
+			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+			return 1;
+		}
+		std::printf("%s: Windows sparse direct benchmark passed\n", Name);
+		return 0;
+	}
+#endif
 	constexpr uint64_t Fixture = 960 * GuestMirror::GiB - 3 * BufferCache::MIRROR_BLOCK_SIZE;
 	void* guest = reinterpret_cast<void*>(Fixture);
 	if (sceKernelMapFlexibleMemory(&guest, GuestBytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
@@ -1404,12 +1933,20 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCapacity(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDispatch(graphics, address);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckDisabledRayTracingPreparation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRemap(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCut(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, false);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckTableReach(graphics, address, true);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckSparseImport(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckManyImports(graphics);
+#ifdef _WIN32
+	if (failure == nullptr && g_skipped.empty() && (segmented || mode == "observe")) {
+		failure = CheckWindowsSparseDirectImport(graphics, segmented);
+		if (failure == nullptr) failure = CheckWindowsSparseDirectFallback(graphics, address);
+		if (failure == nullptr && segmented) failure = CheckWindowsSparseDirectRetirement(graphics);
+	}
+#endif
 	if (sceKernelMunmap(address, GuestBytes) != 0) {
 		std::fprintf(stderr, "%s: FAILED: could not unmap guest backing\n", Name);
 		return 1;

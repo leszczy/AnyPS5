@@ -490,6 +490,7 @@ public:
 	bool WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done, uint32_t& total,
 	                            bool& memory_paused, std::string* strict_failure = nullptr);
 	void FlushManifestRecording();
+	void StopCompileWorkers();
 	void StopManifestAdmission();
 	void CancelCompileWaits();
 	void CancelCompileWaitsOn(std::stop_token stop);
@@ -507,6 +508,7 @@ public:
 		bool                    uses_runtime_tables   = false;
 		bool                    stored                = false;
 		bool                    use_noted             = false;
+		uint32_t                last_use              = 0;
 		bool                    native_bindings       = false;
 		bool                    linked_dispatch_noted = false;
 		ManifestFloatModes      float_modes {};
@@ -552,7 +554,9 @@ public:
 	                              bool native_bindings = false, bool ready_only = false);
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool PreparesGraphicsLibraries() const;
-	void SetRenderContext(RenderContext* context) { m_render = context; }
+	void SetRenderContext(RenderContext* context) { m_render.store(context, std::memory_order_release); }
+	[[nodiscard]] static uint32_t UseClock();
+	void LogPipelineUse();
 	enum class AsyncDraw : uint8_t {
 		Off,
 		WritesMemory,
@@ -619,8 +623,18 @@ private:
 	                                    MemoryTelemetry::PipelineAllocator<std::pair<const Key, Value>>>;
 
 	struct Program {
+		struct ExpandReadSnapshot {
+			uint64_t              address = 0;
+			std::vector<uint32_t> words;
+		};
+		struct ExpandCache {
+			uint64_t                        base = 0;
+			std::vector<uint32_t>           user_data;
+			std::vector<ExpandReadSnapshot> reads;
+		};
 		const ShaderModule* GenericModule(uint32_t cursor) const;
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
+		std::unique_ptr<ExpandCache>                   expand_cache;
 		ShaderRecompiler::IR::ResourcePlan           resource_plan;
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
@@ -670,6 +684,9 @@ private:
 #endif
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
+		static void RefreshExpandedShaderSource(ShaderRecompiler::ShaderSource& source,
+		                                        std::unique_ptr<ExpandCache>& cache,
+		                                        const ShaderRecompiler::IR::SrtRuntime& runtime);
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
@@ -726,7 +743,9 @@ private:
 		const char* route = nullptr;
 	};
 	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
+	std::chrono::steady_clock::time_point m_use_logged {};
 	std::optional<std::stop_callback<std::function<void()>>> m_cancel_on_stop;
+	bool m_compile_workers_stopped = false;
 	bool CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                             const std::array<const ShaderModule*, 4>& stages);
 	CacheMap<uint64_t, Pipeline>                                     m_compute_pipelines;
@@ -874,11 +893,13 @@ private:
 	void RunTableJob(CompileJob& job, InputInfo& input_info);
 
 	struct AsyncPipelineJob {
-		bool                               compute = false;
-		bool                               native  = false;
+		bool                               compute  = false;
+		bool                               native   = false;
+		bool                               released = false;
 		GraphicsPipelineKey                key {};
 		std::array<const ShaderModule*, 4> stages {};
 		const ShaderModule*                module  = nullptr;
+		bool                               awaited = false;
 		bool                               library = false;
 	};
 	std::deque<AsyncPipelineJob> m_restore_jobs;
@@ -904,8 +925,17 @@ private:
 	CacheMap<uint64_t, Pipeline>                                     m_async_ready_compute;
 #if defined(ANYPS5_KYTY)
 	std::unordered_set<uint64_t>                                               m_installed_compute_ready;
+	struct ReleasedGraphicsEntry {
+		GraphicsPipelineKey                key {};
+		std::array<const ShaderModule*, 4> stages {};
+	};
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash>           m_released_graphics;
+	std::unordered_map<uint64_t, std::vector<ReleasedGraphicsEntry>>           m_released_graphics_by_stage;
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash>           m_async_released_graphics;
 	std::unordered_set<uint64_t>                                               m_released_compute;
+	std::unordered_map<uint64_t, const ShaderModule*>                          m_released_compute_modules;
+	size_t                                                                     m_pre_rehydrated = 0;
+	std::unordered_set<uint64_t>                                               m_rehydrating_compute;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash>           m_cached_ready_graphics;
 	std::unordered_set<uint64_t>                                               m_cached_ready_compute;
 	[[nodiscard]] bool StartupStages(std::span<const ShaderModule* const> stages) const;
@@ -914,6 +944,10 @@ private:
 	void               NoteReleasedReuse(bool reused, const char* kind, uint64_t key);
 	void               DestroyPreparedPipeline(Pipeline& pipeline) const;
 	size_t             ReleaseCachedReadyPipelines();
+	void               RehydrateReleasedComputeAhead(std::span<const ShaderModule* const> modules);
+	void               RehydrateReleasedGraphicsAhead(uint64_t stage_module_id);
+	size_t             QueueReleasedGraphicsRehydrates(uint64_t stage_module_id, size_t limit);
+	void               PreRehydrateWarmPipelines(bool has_headroom);
 #endif
 	std::unordered_set<uint64_t>                                               m_async_asked_compute;
 	std::mutex                                                       m_async_mutex;
@@ -925,6 +959,11 @@ private:
 	                          const ShaderModule* pixel);
 	bool                                                             m_async_stopping = false;
 	std::vector<std::jthread>                                        m_async_threads;
+#if defined(ANYPS5_KYTY)
+	std::condition_variable                                          m_rehydrate_available;
+	std::deque<AsyncPipelineJob>                                     m_rehydrate_jobs;
+	std::vector<std::jthread>                                        m_rehydrate_threads;
+#endif
 	bool                                                             m_async_handoff = false;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_claimed_graphics;
 	std::unordered_set<uint64_t>                                     m_claimed_compute;
@@ -1024,7 +1063,7 @@ private:
 	[[nodiscard]] AsyncDraw HeldDraw(const CommandBuffer& command, const DrawRenderState& state,
 	                                 const DrawTargets& targets) const;
 	[[nodiscard]] bool LiveTargets(const DrawTargets& targets) const;
-	RenderContext* m_render = nullptr;
+	std::atomic<RenderContext*> m_render {nullptr};
 	bool CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                               const std::array<const ShaderModule*, 4>& stages, bool allow_link = true);
 	bool CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
@@ -1059,11 +1098,15 @@ private:
 #endif
 	void QueueAsyncPipeline(const AsyncPipelineJob& job);
 	template <typename Matches>
-	bool TakeQueuedAsyncPipeline(Matches&& matches);
+	bool TakeQueuedAsyncPipeline(Matches&& matches, AsyncPipelineJob* taken = nullptr);
 	void AsyncPipelineWorker(const std::stop_token& stop);
+#if defined(ANYPS5_KYTY)
+	void RehydrateWorker(const std::stop_token& stop);
+#endif
 	void StopAsyncPipelines();
 	bool WaitGraphicsPipeline(std::unique_lock<std::mutex>& lock, const GraphicsPipelineKey& key,
 	                          std::optional<std::chrono::steady_clock::time_point> until);
+	void EaseMemoryWhileWaiting(std::unique_lock<std::mutex>& lock);
 	void CreateComputePipelineAhead(const ShaderModule& module);
 #if defined(ANYPS5_KYTY)
 	void RequestComputePipelineAhead(const ShaderModule& module);
@@ -1131,7 +1174,7 @@ private:
 		uint64_t m_ticket = 0;
 	};
 
-	CompilationTicket AdmitWorker(const std::stop_token& stop, size_t words, bool driver);
+	CompilationTicket AdmitWorker(const std::stop_token& stop, size_t words, bool driver, bool awaited = false);
 	CompilationTicket AdmitOptimization(const std::stop_token& stop, size_t words);
 	struct ManifestStateDeleter {
 		void operator()(ManifestState* state) const;
@@ -1159,6 +1202,8 @@ private:
 	void StartManifestWorkers();
 	bool WantManifestGraphics(const GraphicsPipelineKey& key);
 	bool WantManifestCompute(uint64_t module_id);
+	std::optional<bool> TakeQueuedManifestCompute(uint64_t module_id);
+	void CompleteQueuedManifestCompute(bool counted, bool compiled);
 	[[nodiscard]] bool ManifestStartupLoading() const;
 	bool LoadStartupComputeNow(const ShaderModule& module);
 	void NoteStartupFirstUseLoad();

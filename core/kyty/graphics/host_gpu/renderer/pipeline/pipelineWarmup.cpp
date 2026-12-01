@@ -177,7 +177,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 		                                     modules.size() - 1, m_restore_jobs.size()));
 		return;
 	}
-	const bool shared = WarmUpSharedCache(m_graphics);
+	const bool shared = m_graphics.precache_rebuild_vulkan || WarmUpSharedCache(m_graphics);
 	const bool lookup = driver_cache_restored && !shared && m_graphics.pipeline_cache_lookup_enabled;
 	std::vector<std::function<void(vk::PipelineCache)>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());

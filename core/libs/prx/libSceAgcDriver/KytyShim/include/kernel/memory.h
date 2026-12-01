@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#include <atomic>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -140,7 +141,32 @@ bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t
 [[nodiscard]] bool GuestViewRange(const uint8_t** base, uint64_t* guest_bytes, uint64_t* view_bytes);
 bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
 bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
+struct PopulatedRunsCursor {
+	uint64_t guest_empty_begin  = 0;
+	uint64_t guest_empty_end    = 0;
+	uint64_t direct_empty_begin = 0;
+	uint64_t direct_empty_end   = 0;
+};
 bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs);
+bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs,
+                         PopulatedRunsCursor& cursor_cache);
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+struct WindowsSparseDirectShadow {
+	uint64_t owner;
+	uint64_t offset;
+	uint64_t allocated_bytes;
+	uint64_t candidate_bytes;
+	uint64_t candidate_runs;
+};
+[[nodiscard]] bool WindowsSparseDirectShadowEnabled() noexcept;
+[[nodiscard]] bool WindowsSparseDirectImportsEnabled() noexcept;
+[[nodiscard]] bool WindowsSparseDirectTransientUploadsEnabled() noexcept;
+[[nodiscard]] void* AcquireWindowsSparseDirectUploadAlias(const void* host, uint64_t bytes);
+void ReleaseWindowsSparseDirectUploadAlias(void* alias) noexcept;
+[[nodiscard]] bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t join,
+                                                  WindowsSparseDirectShadow& shadow,
+                                                  std::vector<std::pair<uint64_t, uint64_t>>* runs = nullptr);
+#endif
 bool TryGetZeroRuns(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& runs);
 [[nodiscard]] uint64_t BackingFileBlocks();
 [[nodiscard]] bool     TryGetBackingFileBlocks(uint64_t& guest, uint64_t& direct);
@@ -181,6 +207,7 @@ bool                   IsBackingReadable(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t BackingEpoch() noexcept;
 enum class BackingShare : uint8_t { Sole, Aliased, Private, Unmapped };
 [[nodiscard]] BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp);
+[[nodiscard]] BackingShare BackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp);
 [[nodiscard]] bool BackingChangesSince(uint64_t epoch,
                                        std::vector<std::pair<uint64_t, uint64_t>>& changes);
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size);
@@ -195,6 +222,8 @@ inline bool TryReadGpuCleanBackingToHost(uint64_t vaddr, void* data, uint64_t si
 	return TryReadGpuCleanBacking(vaddr, data, size);
 }
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
+[[nodiscard]] bool WriteDeferredReadbackBacking(uint64_t vaddr, const void* data, uint64_t size,
+                                                 const std::atomic<bool>& renderer_closing) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t WaitForTransientUnmap(uint64_t fault_vaddr) noexcept;
 [[nodiscard]] bool RetryTransientUnmapFault(uint64_t fault_vaddr, uint64_t window) noexcept;

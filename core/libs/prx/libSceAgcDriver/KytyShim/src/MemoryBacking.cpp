@@ -32,6 +32,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <winioctl.h>
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -840,6 +841,9 @@ void EnableViewOnce() {
 #endif
 	DirectMemoryWatchProtections_nid_no_patch(&OnProtectionChange);
 	state.enabled.store(true, std::memory_order_release);
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+	if (WindowsSparseDirectShadowEnabled()) DirectMemoryEnableWindowsSparseShadow_nid_no_patch();
+#endif
 }
 
 }
@@ -1049,12 +1053,14 @@ bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::p
 	return true;
 }
 
-bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs,
+                         PopulatedRunsCursor& cursor_cache) {
 	runs.clear();
 #ifdef _WIN32
 	static_cast<void>(host);
 	static_cast<void>(size);
 	static_cast<void>(join);
+	static_cast<void>(cursor_cache);
 	return false;
 #else
 	const auto& state = State();
@@ -1067,13 +1073,28 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 		const auto file = guest ? state.guest_file : state.direct_file;
 		const auto file_start = guest ? 0 : state.guest_bytes;
 		const auto file_stop = guest ? std::min(end, state.guest_bytes) : end;
+		auto&      empty_begin = guest ? cursor_cache.guest_empty_begin : cursor_cache.direct_empty_begin;
+		auto&      empty_end   = guest ? cursor_cache.guest_empty_end : cursor_cache.direct_empty_end;
 		const auto seek = [&](uint64_t at, uint64_t& data) {
+			if (at >= empty_begin && at < empty_end) {
+				data = empty_end == UINT64_MAX ? PopulatedRuns::None : empty_end;
+				return true;
+			}
 			const auto found = ::lseek(file, static_cast<off_t>(at - file_start), SEEK_DATA);
 			if (found < 0) {
 				data = PopulatedRuns::None;
-				return errno == ENXIO;
+				if (errno == ENXIO) {
+					empty_begin = at;
+					empty_end   = UINT64_MAX;
+					return true;
+				}
+				return false;
 			}
 			data = file_start + static_cast<uint64_t>(found);
+			if (data > at) {
+				empty_begin = at;
+				empty_end   = data;
+			}
 			return true;
 		};
 		if (!PopulatedRuns::Append(seek, PageSize, join, offset, end, cursor, file_stop, runs)) return false;
@@ -1082,6 +1103,113 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 	return true;
 #endif
 }
+
+bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+	PopulatedRunsCursor cursor_cache;
+	return TryGetPopulatedRuns(host, size, join, runs, cursor_cache);
+}
+
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+static std::string_view WindowsSparseDirectMode() noexcept {
+	static const std::string_view mode = [] {
+		const auto* value = std::getenv("ANYPS5_WINDOWS_SPARSE_DIRECT_SHADOW");
+		if (value != nullptr && std::string_view(value) == "1") return std::string_view("1");
+		if (value != nullptr && std::string_view(value) == "observe") return std::string_view("observe");
+		if (value != nullptr && std::string_view(value) == "transient") return std::string_view("transient");
+		return std::string_view {};
+	}();
+	return mode;
+}
+
+bool WindowsSparseDirectShadowEnabled() noexcept {
+	return !WindowsSparseDirectMode().empty();
+}
+
+bool WindowsSparseDirectImportsEnabled() noexcept {
+	return WindowsSparseDirectMode() == "1" || WindowsSparseDirectTransientUploadsEnabled();
+}
+
+bool WindowsSparseDirectTransientUploadsEnabled() noexcept {
+	return WindowsSparseDirectMode() == "transient";
+}
+
+void* AcquireWindowsSparseDirectUploadAlias(const void* host, uint64_t bytes) {
+	if (host == nullptr || bytes < 64 * 1024 || (bytes & HostPageMask) != 0) return nullptr;
+	void* file = nullptr;
+	uint64_t offset = 0;
+	uint64_t owner = 0;
+	const auto* start = static_cast<const uint8_t*>(host);
+	if (!ResolveWindowsSparseDirectBacking_nid_no_patch(start, bytes, &offset, &file, &owner)) return nullptr;
+	CloseHandle(file);
+	void* alias = nullptr;
+	if (!AcquireWindowsSparseDirectBackingAlias_nid_no_patch(start, bytes, offset, owner, HostPageSize, &alias)) return nullptr;
+	return alias;
+}
+
+void ReleaseWindowsSparseDirectUploadAlias(void* alias) noexcept {
+	(void)ReleaseWindowsSparseDirectBackingAlias_nid_no_patch(alias);
+}
+
+bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t join, WindowsSparseDirectShadow& shadow,
+                                    std::vector<std::pair<uint64_t, uint64_t>>* runs) {
+	shadow = {};
+	if (runs != nullptr) runs->clear();
+	if (!WindowsSparseDirectShadowEnabled() || size == 0 || (size & PageMask) != 0) return false;
+	const auto epoch = BackingEpoch();
+	void* file = nullptr;
+	uint64_t offset = 0;
+	uint64_t owner = 0;
+	if (!ResolveWindowsSparseDirectBacking_nid_no_patch(host, size, &offset, &file, &owner)) return false;
+	constexpr auto max_offset = static_cast<uint64_t>(INT64_MAX);
+	if ((offset & PageMask) != 0 || offset > max_offset || size > max_offset - offset) {
+		CloseHandle(file);
+		return false;
+	}
+	shadow.owner = owner;
+	shadow.offset = offset;
+	FILE_ALLOCATED_RANGE_BUFFER request {};
+	request.FileOffset.QuadPart = static_cast<LONGLONG>(offset);
+	request.Length.QuadPart = static_cast<LONGLONG>(size);
+	std::array<FILE_ALLOCATED_RANGE_BUFFER, 512> extents;
+	DWORD returned = 0;
+	const auto queried = DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &request, sizeof(request), extents.data(),
+	                                     sizeof(extents), &returned, nullptr);
+	CloseHandle(file);
+	if (!queried || returned > sizeof(extents) || returned % sizeof(extents[0]) != 0 || BackingEpoch() != epoch) return false;
+
+	WindowsSparseDirectShadow result {owner, offset, 0, 0, 0};
+	std::vector<std::pair<uint64_t, uint64_t>> planned;
+	uint64_t last_extent = 0;
+	uint64_t last_candidate = 0;
+	for (size_t index = 0; index < returned / sizeof(extents[0]); ++index) {
+		const auto& extent = extents[index];
+		if (extent.FileOffset.QuadPart < 0 || extent.Length.QuadPart <= 0) return false;
+		const auto first = static_cast<uint64_t>(extent.FileOffset.QuadPart);
+		const auto length = static_cast<uint64_t>(extent.Length.QuadPart);
+		if (first < last_extent || length > max_offset - first) return false;
+		last_extent = first + length;
+		const auto clipped_start = std::max(offset, first);
+		const auto clipped_end = std::min(offset + size, last_extent);
+		if (clipped_start >= clipped_end) return false;
+		result.allocated_bytes += clipped_end - clipped_start;
+
+		const auto begin = (clipped_start - offset) & ~PageMask;
+		const auto end = ((clipped_end - offset) + PageMask) & ~PageMask;
+		if (result.candidate_runs == 0 || (begin > last_candidate && begin - last_candidate > join)) {
+			++result.candidate_runs;
+			result.candidate_bytes += end - begin;
+			if (runs != nullptr) planned.emplace_back(begin, end - begin);
+		} else if (end > last_candidate) {
+			result.candidate_bytes += end - last_candidate;
+			if (runs != nullptr) planned.back().second = end - planned.back().first;
+		}
+		last_candidate = end;
+	}
+	shadow = result;
+	if (runs != nullptr) *runs = std::move(planned);
+	return true;
+}
+#endif
 
 bool TryGetZeroRuns(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
 	runs.clear();
@@ -1135,21 +1263,37 @@ uint64_t BackingEpoch() noexcept {
 	return g_backing_epoch.load(std::memory_order_acquire);
 }
 
-BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
+namespace {
+
+BackingShare ScanBackingStamp(uint64_t vaddr, uint64_t size, bool stop_on_alias, uint64_t* stamp) {
 	if (!ValidRange(vaddr, size) || !Shim::ViewEnabled()) return BackingShare::Unmapped;
-	const auto& pages = Pages();
-	const auto& shares = Shares();
-	uint64_t mixed = 0xcbf29ce484222325ull;
+	const auto& pages   = Pages();
+	const auto& shares  = Shares();
+	uint64_t    mixed   = 0xcbf29ce484222325ull;
+	bool        aliased = false;
 	for (auto page = vaddr >> PageBits; page <= (vaddr + size - 1u) >> PageBits; ++page) {
 		const auto entry = pages.Load(page);
 		if (entry == 0) return BackingShare::Unmapped;
 		if (entry == PrivateEntry || entry == ZeroEntry) return BackingShare::Private;
 		const auto word = shares.Load(entry);
-		if ((word & ShareTable::CountMask) != 1u) return BackingShare::Aliased;
+		if ((word & ShareTable::CountMask) != 1u) {
+			if (stop_on_alias) return BackingShare::Aliased;
+			aliased = true;
+		}
 		mixed = (mixed ^ ((uint64_t {entry} << 32u) | word)) * 0x100000001b3ull;
 	}
-	*stamp = mixed;
-	return BackingShare::Sole;
+	if (stamp != nullptr) *stamp = mixed;
+	return aliased ? BackingShare::Aliased : BackingShare::Sole;
+}
+
+}
+
+BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
+	return ScanBackingStamp(vaddr, size, true, stamp);
+}
+
+BackingShare BackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
+	return ScanBackingStamp(vaddr, size, false, stamp);
 }
 
 bool BackingChangesSince(uint64_t epoch, std::vector<std::pair<uint64_t, uint64_t>>& changes) {

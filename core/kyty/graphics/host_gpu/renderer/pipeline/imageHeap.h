@@ -133,9 +133,10 @@ private:
 		State    state    = State::Live;
 		bool     table    = false;
 		bool     hashed   = false;
-		bool     freed    = false;
-		bool     evicting = false;
-		bool     parked   = false;
+		bool     freed       = false;
+		bool     evicting    = false;
+		bool     parked      = false;
+		bool     dcc_settled = false;
 	};
 
 	struct Discovery {
@@ -151,6 +152,7 @@ private:
 	struct DccEntry {
 		Discovery               last;
 		TextureCache::ImageDesc desc;
+		uint64_t                clear_memo = 0;
 	};
 
 	struct Readback {
@@ -311,7 +313,10 @@ private:
 	Discovery RecordDiscovery(uint32_t index, const TextureCache::ImageDesc& desc, ImageId image,
 	                   uint64_t mappings, uint64_t backing);
 	bool     RangeUnchanged(Discovery& last);
-	bool     ReuseDcc(DccEntry& entry);
+	bool     ReuseDcc(DccEntry& entry, bool& settled);
+	void     ExpandDccSettledBounds(const Discovery& last);
+	void     RebuildDccSettledBounds();
+	[[nodiscard]] bool DccSettledRangeOverlaps(GuestRange range) const noexcept;
 	void     Invalidate(uint32_t profile);
 	bool     SelectTableListVictims(const ListKey& keep, size_t slots, std::vector<ListKey>& victims);
 	void     Assign(List& list, size_t slot, uint32_t entry);
@@ -399,7 +404,22 @@ private:
 	std::vector<uint32_t>                                               m_released;
 	std::vector<Discovery>                                              m_held;
 	std::vector<uint32_t>                                               m_declined;
-	std::vector<DccEntry>                                               m_dcc;
+	std::vector<DccEntry>                                               m_dcc_active;
+	std::vector<DccEntry>                                               m_dcc_settled;
+	std::vector<std::pair<uint64_t, uint64_t>>                          m_backing_changes;
+	bool                                                                m_dcc_settled_dirty         = false;
+	uint64_t                                                            m_dcc_settled_image_epoch   = 0;
+	uint64_t                                                            m_dcc_settled_mapping_epoch = 0;
+	uint64_t                                                            m_dcc_settled_backing_epoch = 0;
+	uint64_t                                                            m_dcc_settled_clear_epoch   = 0;
+	uint64_t                                                            m_dcc_settled_meta_epoch    = 0;
+	uint64_t                                                            m_dcc_settled_gc_tick       = 0;
+	uint64_t                                                            m_dcc_settled_min_addr      = UINT64_MAX;
+	uint64_t                                                            m_dcc_settled_max_end       = 0;
+	static constexpr uint32_t                                           DccSettledPageBuckets     = 16384u;
+	static constexpr uint64_t                                           DccSettledMaxRangePages   = 256u;
+	std::array<uint64_t, DccSettledPageBuckets / 64u>                   m_dcc_settled_pages {};
+	bool                                                                m_dcc_settled_has_wide      = false;
 	std::vector<uint32_t>                                               m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
 	uint64_t                                                            m_held_serial = 0;

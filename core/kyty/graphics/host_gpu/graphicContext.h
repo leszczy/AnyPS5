@@ -80,6 +80,7 @@ struct GraphicContext {
 #endif
 	bool                               supports_block_texel_view              = false;
 	bool                               pipeline_cache_lookup_enabled          = false;
+	bool                               precache_rebuild_vulkan                = false;
 #if defined(ANYPS5_KYTY)
 	bool                               pipeline_library_enabled               = false;
 	bool                               pipeline_cache_persistent              = true;

@@ -156,6 +156,7 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 	if (plan.writes && !chained) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
+	if (plan.last_use != nullptr) *plan.last_use = PipelineCache::UseClock();
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, plan.pipeline);
 	m_context.NoteFirstGuestCommand(true);
 	vk_buffer.dispatch(group_counts[0], group_counts[1], group_counts[2]);
@@ -177,7 +178,7 @@ static bool ThinPushLayout(const ShaderRecompiler::IR::CompiledShaderInfo& progr
 	return Thin::SamePushData(plan, shader_data, packed);
 }
 
-void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info, const PipelineCache::Pipeline& pipeline,
+void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info, PipelineCache::Pipeline& pipeline,
                                        const PreparedBindings& bindings, const HW::ComputeShaderInfo& cs_regs,
                                        uint32_t mode, bool writes, bool indirect_writes) {
 	auto* op = OwnThin().current;
@@ -202,6 +203,7 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	entry.refusals         = Thin::Classify(facts);
 	entry.learned          = m_context.FrameNumber();
 	plan.pipeline          = pipeline.pipeline;
+	plan.last_use          = &pipeline.last_use;
 	plan.layout            = pipeline.pipeline_layout;
 	plan.push_stages       = pipeline.push_stages;
 	plan.thread_dimensions = input_info.dispatch_thread_dimensions;

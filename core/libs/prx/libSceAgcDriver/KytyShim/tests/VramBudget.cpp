@@ -233,6 +233,50 @@ struct VramBudgetTestAccess {
 		const auto*        image = cache.m_slot_images.try_get(id);
 		return image != nullptr && image->registered;
 	}
+
+	static bool CheckColdTexturePressure(GraphicContext& graphics, RenderContext& renderer, ImageInfo info) {
+		constexpr uint64_t GiB = 1ull << 30u;
+		auto& cache = renderer.GetTextureCache();
+		auto& executor = renderer.GetRenderExecutor();
+		const auto cold = CreateImage(cache, info);
+		info.data.address += info.data.size;
+		const auto pinned = CreateImage(cache, info);
+		info.data.address += info.data.size;
+		const auto written = CreateImage(cache, info);
+		{
+			Common::ScopedLock lock {cache.m_lock};
+			cache.m_slot_images[pinned].table_pins++;
+		}
+		MarkMixedOwnership(cache, written);
+		const auto now = std::chrono::steady_clock::now();
+		for (int pass = 0; pass < 3; pass++) {
+			CollectAt(cache, now + std::chrono::milliseconds(pass));
+		}
+		info.data.address += info.data.size;
+		const auto recent = CreateImage(cache, info);
+
+		SetReportedMemory(graphics, 6 * GiB, 4 * GiB);
+		executor.BeginGuestOperation(0, false, true, false);
+		const bool retained_below_pressure = IsImageRegistered(cache, cold);
+		cache.m_next_pressure_retirement = {};
+		SetReportedMemory(graphics, 6 * GiB, 5 * GiB);
+		executor.BeginGuestOperation(0, false, true, false);
+		bool passed = false;
+		{
+			Common::ScopedLock lock {cache.m_lock};
+			passed = retained_below_pressure && cache.m_slot_images.try_get(cold) == nullptr &&
+			         cache.m_slot_images[pinned].registered && cache.m_slot_images[written].registered &&
+			         cache.m_slot_images[recent].registered;
+			cache.m_slot_images[pinned].table_pins--;
+			for (const auto id: {cold, pinned, written, recent}) {
+				if (cache.m_slot_images.try_get(id) != nullptr) cache.FreeImage(id);
+			}
+		}
+		renderer.GetCommandScheduler().Finish();
+		graphics.TrimRecycledImages();
+		SetReportedMemory(graphics, 6 * GiB, 0);
+		return passed;
+	}
 };
 
 }
@@ -515,7 +559,8 @@ const char* CheckSpillContent(GraphicContext& graphics, CommandScheduler& schedu
 	return nullptr;
 }
 
-const char* CheckGuestEviction(GraphicContext& graphics, TextureCache& textures, uint64_t address) {
+const char* CheckGuestEviction(GraphicContext& graphics, RenderContext& renderer, uint64_t address) {
+	auto& textures = renderer.GetTextureCache();
 	if (!VramBudgetTestAccess::CheckParkedDepth(textures, address)) return "parked depth image budget or reuse";
 	ImageInfo info;
 	info.data.address = address;
@@ -524,6 +569,9 @@ const char* CheckGuestEviction(GraphicContext& graphics, TextureCache& textures,
 	info.extent       = vk::Extent3D {64, 64, 1};
 	info.pitch        = 64;
 	info.UpdateSize();
+	if (!VramBudgetTestAccess::CheckColdTexturePressure(graphics, renderer, info)) {
+		return "operation-boundary pressure trim did not retire only the cold clean texture";
+	}
 
 	TextureCache::ImageDesc desc {.info = info};
 	desc.view_info.format = info.pixel_format;
@@ -759,7 +807,7 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 		return CheckSpillContent(graphics, scheduler, textures, address + LazyCaseOffset, 256, 1);
 	}
 	const auto* failure = address == 0 ? CheckVramBudget(graphics, textures, renderer.GetBufferCache())
-	                                  : CheckGuestEviction(graphics, textures, address);
+	                                  : CheckGuestEviction(graphics, renderer, address);
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
 	scheduler.WaitPriorityOperations(last);

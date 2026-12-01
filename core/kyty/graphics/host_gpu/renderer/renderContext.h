@@ -25,6 +25,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <shared_mutex>
@@ -43,6 +44,26 @@ struct ShaderBufferResource;
 
 class GuestGpu;
 
+enum class BdaFullSyncReason : uint8_t {
+	DirectRequest,
+	NativeRayQuery,
+	ShaderReachUnproven,
+	RayQueryHeuristic,
+	RecordReachUnproven,
+	RayQueryReachUnproven,
+	MissingUserData,
+	UnmappedTable,
+	GpuWrittenTable,
+	UnregisteredBvh,
+	InvalidRecordTable,
+	RecordTableLimit,
+};
+
+struct BdaFullSyncCause {
+	BdaFullSyncReason reason = BdaFullSyncReason::DirectRequest;
+	uint64_t shader_hash    = 0;
+};
+
 class RenderContext {
 public:
 	static constexpr uint64_t SelfSizedHeaderBytes = 4 * BufferCache::CACHING_PAGESIZE;
@@ -55,8 +76,7 @@ public:
 	[[nodiscard]] GraphicContext&           GetGraphics() const noexcept { return m_graphics; }
 	void NoteFirstGuestCommand(bool compute);
 	void                                    InitializeGpu(VideoOut::VideoOutDriver* video_out);
-	void                                    ShutdownGpu();
-	bool                                    CloseGuestMemory();
+	bool                                    ShutdownGpu(bool closing_process = false);
 	void                                    ReleaseDeviceMemory();
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
@@ -79,6 +99,7 @@ public:
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 	void PrepareGpuWrite(const void* destination, uint64_t size) noexcept;
 	void WriteFromCompletion(void* destination, const void* data, uint64_t size) noexcept;
+	[[nodiscard]] bool PublishDeferredBufferReadback(uint64_t address, const void* data, uint64_t size) noexcept;
 	void WriteQwordsFromCompletion(void* destination, const uint64_t* values, uint32_t count,
 	                               uint64_t stride) noexcept;
 	void NoteOperation(uint64_t submit_id, bool after_wait) noexcept {
@@ -119,8 +140,10 @@ public:
 	void               CacheDmaBases(const ShaderStageRuntime& runtime);
 	void               CacheIndexedBufferReads(const ShaderStageRuntime& runtime);
 	bool               CacheSelfSizedBuffers(const ShaderStageRuntime& runtime);
-	[[nodiscard]] bool SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* const> stages);
-	void               PrepareBda(bool may_write, bool full_sync = true, BdaWriteTracking tracking = BdaWriteTracking::Unknown);
+	[[nodiscard]] bool SynchronizeDmaFootprint(std::span<const ShaderStageRuntime* const> stages,
+	                                           BdaFullSyncCause* cause = nullptr);
+	void PrepareBda(bool may_write, bool full_sync = true, BdaWriteTracking tracking = BdaWriteTracking::Unknown,
+	                BdaFullSyncCause cause = {});
 	void               PrepareHackMarks();
 	void PrepareShaderBda(std::span<const ShaderStageRuntime* const> stages, bool may_write);
 	void               RunGarbageCollector();
@@ -139,7 +162,8 @@ private:
 	[[nodiscard]] bool RayQueryMemoryReadable(uint64_t address, uint64_t size);
 	void CacheTlasMemory(const ShaderStageRuntime& runtime);
 	void CacheTlasMemory(const ShaderStageRuntime& runtime, const RayTracing::TlasSource& source, bool note_instances);
-	[[nodiscard]] bool SynchronizeDmaReach(std::span<const ShaderStageRuntime* const> stages, bool bind_spans = false);
+	[[nodiscard]] bool SynchronizeDmaReach(std::span<const ShaderStageRuntime* const> stages, bool bind_spans,
+	                                       BdaFullSyncCause* cause = nullptr);
 	[[nodiscard]] bool AddRecordReach(const ShaderStageRuntime& runtime);
 	[[nodiscard]] bool AddRayTracingReach(const ShaderStageRuntime& runtime);
 	[[nodiscard]] bool RayQueryTableVsharp(const ShaderStageRuntime& runtime, uint32_t table,
@@ -154,6 +178,7 @@ private:
 		int                                 event_id = 0;
 	};
 
+	bool CloseGuestMemory(std::chrono::steady_clock::time_point deadline);
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&           m_graphics;
@@ -176,6 +201,8 @@ private:
 	std::shared_timed_mutex   m_teardown_mutex;
 	std::shared_timed_mutex   m_fault_mutex;
 	std::atomic<bool>         m_memory_closed {false};
+	std::atomic<bool>         m_reported_cancelled_readback {false};
+	std::atomic<bool>         m_faults_closed {false};
 	std::atomic<bool>         m_device_released {false};
 	RangeSet                  m_mapped_ranges;
 	uint64_t                  m_mapped_ranges_version = 0;
@@ -220,6 +247,7 @@ private:
 	uint64_t m_bda_generation        = 1;
 	uint64_t m_bda_synced_generation = 0;
 	uint64_t m_bda_unbounded_ops = 0;
+	bool m_first_bda_expansion_reported = false;
 	struct TracedProgram {
 		uint64_t unbounded_ops = 0;
 		uint8_t  recent        = 0;

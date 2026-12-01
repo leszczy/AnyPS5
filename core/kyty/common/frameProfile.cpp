@@ -84,7 +84,8 @@ constexpr std::array<std::string_view, CounterCount> CounterNames {
     "cp_suspend_lt_4_ms", "cp_suspend_lt_8_ms", "cp_suspend_ge_8_ms",
     "cp_wait_point",
     "cp_wait_host_ready", "cp_wait_execution", "cp_wait_release_mem", "cp_wait_write_data", "cp_wait_dma_data", "cp_wait_fallback",
-    "guest_suspend_point_us", "guest_frame_ready_us", "labels_released", "labels_released_data", "labels_released_clock"};
+    "guest_suspend_point_us", "guest_frame_ready_us", "labels_released", "labels_released_data", "labels_released_clock",
+    "host_import_queries", "host_import_requested_bytes", "host_import_fallbacks", "host_import_fallback_bytes"};
 
 constexpr std::array<std::string_view, GaugeCount> GaugeNames {"vram_mib", "vram_budget_mib", "mirror_mib",
                                                                "pipelines"};
@@ -322,23 +323,25 @@ void Settle(ThreadState& state, uint64_t now) noexcept {
 	state.mark.store(now, std::memory_order_relaxed);
 }
 
-void Retire() noexcept {
-	auto* state = t_state;
-	t_dead      = true;
+void Retire(ThreadState* state) noexcept {
+#ifndef _WIN32
+	t_dead = true;
+	t_state = nullptr;
+#endif
 	if (state == nullptr) return;
 	Settle(*state, Tsc());
 	ReadCpu(*state);
 	state->retired.store(true, std::memory_order_release);
-	t_state = nullptr;
 }
 
+#ifndef _WIN32
 struct Registration {
-	Registration() noexcept = default;
-	~Registration() { Retire(); }
-	void Touch() noexcept {}
+	ThreadState* state = nullptr;
+	~Registration() { Retire(state); }
 };
 
 thread_local Registration t_registration;
+#endif
 
 void Reset(ThreadState& state) noexcept {
 	for (size_t node = 0; node < MaxNodes; ++node) {
@@ -378,7 +381,6 @@ ThreadState* Attach() noexcept {
 			return nullptr;
 		}
 	}
-	t_registration.Touch();
 	auto& state = global->threads[index];
 	state.gen.fetch_add(1, std::memory_order_acq_rel);
 	std::atomic_thread_fence(std::memory_order_release);
@@ -394,6 +396,16 @@ ThreadState* Attach() noexcept {
 	state.current.store(0, std::memory_order_relaxed);
 	state.nodes.store(1, std::memory_order_relaxed);
 	state.gen.fetch_add(1, std::memory_order_release);
+#ifdef _WIN32
+	static const DWORD slot = FlsAlloc(+[](void* value) { Retire(static_cast<ThreadState*>(value)); });
+	if (slot == FLS_OUT_OF_INDEXES || !FlsSetValue(slot, &state)) {
+		state.retired.store(true, std::memory_order_release);
+		global->dropped.fetch_add(1, std::memory_order_relaxed);
+		return nullptr;
+	}
+#else
+	t_registration.state = &state;
+#endif
 	t_state = &state;
 	return &state;
 }

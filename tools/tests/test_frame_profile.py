@@ -208,14 +208,19 @@ class EngineRun(unittest.TestCase):
                 self.assertLess(abs(total - line["wall_ms"]), 0.1 * line["wall_ms"], line)
                 self.assertIn("record", line["threads"])
                 self.assertIn("record", line["by_thread"])
-                if line["wall_ms"] >= 5:
+                if line["by_thread"]["record"]["wall"].get("vk_submit", 0) > 0:
                     self.assertIn("vk_submit", line["waits"].get("record", {}), line["frame"])
+            self.assertTrue(any(line["by_thread"]["record"]["wall"].get("vk_submit", 0) > 0 for line in full))
             first = full[0]
             self.assertIsNone(first["gpu_ms"])
             self.assertEqual(first["counts"]["dispatches"], 4)
             self.assertEqual(first["counts"]["table_slots_resolved"], 400)
             self.assertEqual(first["counts"]["descriptors_written"], 20)
             self.assertEqual(first["counts"]["null_images"], 3)
+            self.assertEqual(first["counts"]["host_import_queries"], 2)
+            self.assertEqual(first["counts"]["host_import_requested_bytes"], 128 << 20)
+            self.assertEqual(first["counts"]["host_import_fallbacks"], 1)
+            self.assertEqual(first["counts"]["host_import_fallback_bytes"], 64 << 20)
             if sys.platform in ("linux", "win32"):
                 self.assertIsInstance(first["memory"]["rss_mib"], int)
             if sys.platform == "win32":

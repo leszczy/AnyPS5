@@ -220,16 +220,47 @@ public:
 	[[nodiscard]] vk::ImageLayout ReadLayout() const noexcept {
 		return info.IsDepth() ? PreferredLayout(vk::ImageLayout::eDepthStencilReadOnlyOptimal) : vk::ImageLayout::eGeneral;
 	}
+	static constexpr vk::AccessFlags2 ReaderAccess =
+	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eShaderRead |
+	    vk::AccessFlagBits2::eShaderSampledRead | vk::AccessFlagBits2::eShaderStorageRead;
+	[[nodiscard]] bool ReadReady(const VulkanImageState& state, vk::ImageLayout layout,
+	                             vk::AccessFlags2 access) const noexcept {
+		if (state.layout != layout) {
+			return false;
+		}
+		if (m_graphics.unified_image_layouts_enabled && layout == vk::ImageLayout::eGeneral &&
+		    access && !(access & ~ReaderAccess)) {
+			return static_cast<bool>(state.access_mask) && !(state.access_mask & ~ReaderAccess);
+		}
+		return state.access_mask == access;
+	}
 	[[nodiscard]] bool Settled(vk::ImageLayout layout, vk::AccessFlags2 access) const noexcept {
-		return backing.subresource_states.empty() && backing.state.layout == layout &&
-		       backing.state.access_mask == access;
+		return backing.subresource_states.empty() && ReadReady(backing.state, layout, access);
 	}
 	struct HeapChange {
 		GuestRange data;
 		uint64_t   serial = 0;
 	};
 
+	[[nodiscard]] uint64_t ContentVersion() const noexcept {
+		return content_version.load(std::memory_order_acquire);
+	}
+	void ContentChanged() const noexcept {
+		content_version.fetch_add(1u, std::memory_order_release);
+	}
+	void LayoutChanged(bool notify_heap) const {
+		state_epoch.fetch_add(1u, std::memory_order_relaxed);
+		if (version != nullptr) {
+			change_journal.Push(version_index);
+			version->fetch_add(1u, std::memory_order_release);
+		}
+		if (notify_heap && heap_refs.load(std::memory_order_relaxed) != 0u) {
+			std::scoped_lock lock {heap_mutex};
+			heap_changes.push_back({info.data, serial});
+		}
+	}
 	void StateChanged() const noexcept {
+		ContentChanged();
 		state_epoch.fetch_add(1u, std::memory_order_relaxed);
 		if (version != nullptr) {
 			change_journal.Push(version_index);
@@ -240,11 +271,8 @@ public:
 	static inline ImageChangeJournal    change_journal;
 	[[nodiscard]] static uint64_t       StateEpoch() noexcept { return state_epoch.load(std::memory_order_relaxed); }
 	void HeapChanged() const {
-		StateChanged();
-		if (heap_refs.load(std::memory_order_relaxed) != 0u) {
-			std::scoped_lock lock {heap_mutex};
-			heap_changes.push_back({info.data, serial});
-		}
+		ContentChanged();
+		LayoutChanged(true);
 	}
 
 	static inline std::mutex              heap_mutex;
@@ -286,8 +314,9 @@ public:
 #if defined(ANYPS5_KYTY)
 	std::array<uint64_t, 4> target_frames {};
 #endif
-	std::atomic<uint32_t>* version       = nullptr;
-	uint32_t               version_index = 0;
+	std::atomic<uint32_t>*        version         = nullptr;
+	uint32_t                      version_index   = 0;
+	mutable std::atomic<uint64_t> content_version {0};
 
 private:
 	friend struct ImageTestAccess;

@@ -123,6 +123,10 @@ int main(int argc, char** argv) {
 	for (int frame = 0; frame < 10; ++frame) {
 		Profile::Count(Counter::GuestSubmits);
 		if (frame == 0) {
+			Profile::Count(Counter::HostImportQueries, 2);
+			Profile::Count(Counter::HostImportRequestedBytes, 128ull << 20u);
+			Profile::Count(Counter::HostImportFallbacks);
+			Profile::Count(Counter::HostImportFallbackBytes, 64ull << 20u);
 			Profile::Event(Profile::EventKind::Stall, Profile::OpKind::Dispatch, 0x55, 0x66, 12.5,
 			               "compute-wait generic-unbound:cs");
 			for (int skip = 0; skip < 2; ++skip) {

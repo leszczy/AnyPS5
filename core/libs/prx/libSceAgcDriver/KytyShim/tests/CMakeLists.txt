@@ -243,6 +243,11 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_test(NAME kyty_shim_renderer_shutdown COMMAND kyty_shim_cross_queue_label_order_tests renderer-shutdown)
     set_tests_properties(kyty_shim_renderer_shutdown PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_renderer_shutdown: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_gpu_ordered_release_mem
+             COMMAND kyty_shim_cross_queue_label_order_tests gpu-ordered-release-mem)
+    set_tests_properties(kyty_shim_gpu_ordered_release_mem PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            LABELS "cross_queue_order"
+            PASS_REGULAR_EXPRESSION "kyty_shim_gpu_ordered_release_mem: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
@@ -252,6 +257,20 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_label_order COMMAND kyty_shim_label_order_tests)
     set_tests_properties(kyty_shim_label_order PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "kyty_shim_label_order: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
+    add_test_executable(kyty_shim_settled_metadata_tests ${CMAKE_CURRENT_SOURCE_DIR}/SettledMetadata.cpp)
+    configure_host_test_executable(kyty_shim_settled_metadata_tests)
+    target_include_directories(kyty_shim_settled_metadata_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
+    add_test(NAME kyty_shim_settled_metadata COMMAND kyty_shim_settled_metadata_tests)
+    set_tests_properties(kyty_shim_settled_metadata PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "kyty_shim_settled_metadata: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
+    add_test_executable(kyty_shim_gpu_write_epochs_tests ${CMAKE_CURRENT_SOURCE_DIR}/GpuWriteEpochs.cpp)
+    configure_host_test_executable(kyty_shim_gpu_write_epochs_tests)
+    target_include_directories(kyty_shim_gpu_write_epochs_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
+    add_test(NAME kyty_shim_gpu_write_epochs COMMAND kyty_shim_gpu_write_epochs_tests)
+    set_tests_properties(kyty_shim_gpu_write_epochs PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "kyty_shim_gpu_write_epochs: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
@@ -457,6 +476,12 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         set_tests_properties(kyty_shim_indirect_dispatch_dimensions PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
                 ENVIRONMENT "KYTY_GPU_PIPELINE=0"
                 PASS_REGULAR_EXPRESSION "kyty_shim_indirect_dispatch_dimensions: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+        add_test(NAME kyty_shim_bulk_clear_readback
+                COMMAND kyty_shim_indirect_dispatch_dimensions_tests bulk-clear-readback)
+        set_tests_properties(kyty_shim_bulk_clear_readback PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
+                ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_READBACK_TRACE=1"
+                PASS_REGULAR_EXPRESSION "access=write_fault .* copy_bytes=28 .* bulk_store_bytes=8 bulk_store_copy_bytes=8"
+                FAIL_REGULAR_EXPRESSION "FAILED")
         target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/SubmitAhead.cpp)
         add_test_executable(kyty_shim_submit_ahead_tests ${CMAKE_CURRENT_SOURCE_DIR}/SubmitAheadMain.cpp)
         configure_host_test_executable(kyty_shim_submit_ahead_tests)
@@ -1018,6 +1043,21 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_table_texture_formats COMMAND kyty_shim_table_texture_formats_tests)
     set_tests_properties(kyty_shim_table_texture_formats PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_table_texture_formats: ok"
+            FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+endif()
+
+if(NOT ANYPS5_KYTY_DLL)
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/TextureBaseTrim.cpp)
+    add_test_executable(kyty_shim_texture_base_trim_tests ${CMAKE_CURRENT_SOURCE_DIR}/TextureBaseTrimMain.cpp)
+    configure_host_test_executable(kyty_shim_texture_base_trim_tests)
+    target_link_libraries(kyty_shim_texture_base_trim_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_texture_base_trim COMMAND kyty_shim_texture_base_trim_tests)
+    set_tests_properties(kyty_shim_texture_base_trim PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_texture_base_trim: ok"
+            FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_texture_base_trim_off COMMAND kyty_shim_texture_base_trim_tests)
+    set_tests_properties(kyty_shim_texture_base_trim_off PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_TEXTURE_BASE_TRIM=0" PASS_REGULAR_EXPRESSION "kyty_shim_texture_base_trim: ok"
             FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
 

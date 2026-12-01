@@ -385,7 +385,8 @@ struct PipelineCache::ManifestState {
 	struct DeferredCompile {
 		std::function<void(const std::stop_token&)> run;
 		std::function<bool()>                       wanted;
-		bool                                        counted = false;
+		uint64_t                                    compute_module_id = 0;
+		bool                                        counted           = false;
 	};
 	ManifestCompileQueue<DeferredCompile> compile_queue {
 	    ManifestAdmission::PlayingDriverJobs - ManifestAdmission::PromotedDriverJobs, ManifestAdmission::PromotedDriverJobs};
@@ -490,14 +491,15 @@ struct PipelineCache::ManifestState {
 		            finished.driver, finished.light, built - modules, created - previous);
 	}
 
-	enum class Source { Manifest, Runtime, Optimization };
+	enum class Source { Manifest, Runtime, AwaitedRuntime, Optimization };
 
 	CompilationTicket Admit(const std::stop_token& stop, size_t words, bool driver, Source source = Source::Manifest,
 	                        const std::function<bool()>& wanted = {}, bool* deferred = nullptr) {
 		std::unique_lock lock(mutex);
 		const auto since      = std::chrono::steady_clock::now();
 		const auto caller     = std::this_thread::get_id();
-		const bool foreground = source == Source::Runtime;
+		const bool awaited    = source == Source::AwaitedRuntime;
+		const bool foreground = awaited || source == Source::Runtime;
 		bool       urgent     = false;
 		bool       parked     = false;
 		if (foreground) admission.NoteForegroundWaiting(true);
@@ -529,6 +531,7 @@ struct PipelineCache::ManifestState {
 			const auto now = std::chrono::steady_clock::now();
 			SampleAdmission(now);
 			const auto ticket = source == Source::Optimization ? admission.AdmitOptimization(now, words)
+			                    : awaited    ? admission.AdmitAwaitedForeground(now, words, caller, since)
 			                    : foreground ? admission.AdmitForeground(now, words, driver, caller, since)
 			                    : urgent     ? admission.AdmitPromoted(now, words, driver, caller, since)
 			                                 : admission.Admit(now, words, driver, caller, since);
@@ -687,8 +690,10 @@ void PipelineCache::CompilationTicket::Reset() {
 	if (m_state != nullptr) std::exchange(m_state, nullptr)->Release(m_ticket);
 }
 
-PipelineCache::CompilationTicket PipelineCache::AdmitWorker(const std::stop_token& stop, size_t words, bool driver) {
-	return m_manifest->Admit(stop, words, driver, ManifestState::Source::Runtime);
+PipelineCache::CompilationTicket PipelineCache::AdmitWorker(const std::stop_token& stop, size_t words, bool driver,
+                                                           bool awaited) {
+	return m_manifest->Admit(stop, words, driver, awaited ? ManifestState::Source::AwaitedRuntime
+	                                                      : ManifestState::Source::Runtime);
 }
 
 PipelineCache::CompilationTicket PipelineCache::AdmitOptimization(const std::stop_token& stop, size_t words) {
@@ -858,6 +863,7 @@ bool PipelineCache::TakeReleasedGraphics(const GraphicsPipelineKey& key) {
 
 bool PipelineCache::TakeReleasedCompute(uint64_t module_id) {
 	std::scoped_lock lock(m_async_mutex);
+	m_released_compute_modules.erase(module_id);
 	return m_released_compute.erase(module_id) != 0;
 }
 
@@ -1085,6 +1091,32 @@ bool PipelineCache::WantManifestCompute(uint64_t module_id) {
 	return want != ManifestWant::Unknown;
 }
 
+std::optional<bool> PipelineCache::TakeQueuedManifestCompute(uint64_t module_id) {
+	if (m_graphics.precache_rebuild_vulkan || m_manifest == nullptr || module_id == 0) return std::nullopt;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	if (state.startup && !state.guest_released) return std::nullopt;
+	auto stolen = state.compile_queue.Steal(
+	    [module_id](const ManifestState::DeferredCompile& job) { return job.compute_module_id == module_id; });
+	if (!stolen) return std::nullopt;
+	state.compute_promotion.End(module_id);
+	++state.running;
+	return stolen->counted;
+}
+
+void PipelineCache::CompleteQueuedManifestCompute(bool counted, bool compiled) {
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	--state.running;
+	if (compiled) ++state.promoted_jobs;
+	if (state.startup && counted) {
+		++state.startup_done;
+		if (state.startup_wait) state.startup_wait->last_progress = std::chrono::steady_clock::now();
+	}
+	state.available.notify_all();
+	FinishStartupIfIdle();
+}
+
 bool PipelineCache::ManifestStartupLoading() const {
 	if (m_manifest == nullptr || !m_manifest_warm) return false;
 	std::scoped_lock lock(m_manifest->mutex);
@@ -1092,7 +1124,8 @@ bool PipelineCache::ManifestStartupLoading() const {
 }
 
 bool PipelineCache::LoadStartupComputeNow(const ShaderModule& module) {
-	if (m_manifest == nullptr || !m_manifest_warm || !m_compile_compute_pipelines || !HasShaderModule(module)) return false;
+	if (m_graphics.precache_rebuild_vulkan || m_manifest == nullptr || !m_manifest_warm ||
+	    !m_compile_compute_pipelines || !HasShaderModule(module)) return false;
 	auto& state = *m_manifest;
 	{
 		std::unique_lock lock(m_async_mutex);
@@ -4151,7 +4184,8 @@ void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, cons
 	bool        deferred = false;
 	(void)RunDroppable(state.dropped, false, stage->info.shader_hash, 0,
 	                   fmt::format("library of stage {:016x}", stage->info.shader_hash), [&] {
-		if (!resumed && m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
+		if (!resumed && !m_graphics.precache_rebuild_vulkan &&
+		    m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
 		if (const auto ticket = state.Admit(stop, stage->spirv_words, true, ManifestState::Source::Manifest, {},
 		                                    Deferrable(&deferred))) {
 			(void)m_libraries->PrepareStage(job.key, job.stages, job.native, true);
@@ -4256,6 +4290,10 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 #if defined(ANYPS5_KYTY)
 		if (release) {
 			m_released_graphics.insert(key);
+			const uint64_t anchor = stages[3] != nullptr ? stages[3]->id : (stages[0] != nullptr ? stages[0]->id : 0u);
+			if (anchor != 0u) {
+				m_released_graphics_by_stage[anchor].push_back({key, stages});
+			}
 		} else if (created) {
 			m_async_ready.try_emplace(key, pipeline);
 			if (cache_hit) m_cached_ready_graphics.insert(key);
@@ -4309,7 +4347,7 @@ void PipelineCache::PrepareManifestLibraries(const GraphicsPipelineKey& key, con
 	bool deferred = false;
 	(void)RunDroppable(state.dropped, from_assets, stages[0]->info.shader_hash, key_hash,
 	                   fmt::format("libraries of pipeline {:016x}", key_hash), [&] {
-		if (!resumed && m_libraries->PrepareRecorded(key, stages, false)) return;
+		if (!resumed && !m_graphics.precache_rebuild_vulkan && m_libraries->PrepareRecorded(key, stages, false)) return;
 		if (const auto ticket = state.Admit(stop, words, true, ManifestState::Source::Manifest, {},
 		                                    Deferrable(&deferred))) {
 			(void)m_libraries->PrepareRecorded(key, stages, true);
@@ -4349,7 +4387,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	bool admitted  = true;
 	bool       deferred = false;
 	const bool ran   = RunDroppable(state.dropped, from_assets, module.info.shader_hash, 0, what, [&] {
-		if (!resumed) {
+		if (!resumed && !m_graphics.precache_rebuild_vulkan) {
 			vk::Result lookup_result = vk::Result::eSuccess;
 			cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
 			                                checkpoint_prediction ? &lookup_result : nullptr);
@@ -4369,14 +4407,18 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		const auto ticket = state.Admit(stop, module.spirv_words, true, ManifestState::Source::Manifest,
 		                                [&] { return state.compute_promotion.Wanted(module.id); },
 		                                Deferrable(&deferred));
-		admitted          = static_cast<bool>(ticket);
-		if (admitted) CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache, ComputePipelineCacheMode::KnownMiss);
+		admitted = static_cast<bool>(ticket);
+		if (admitted) {
+			const auto mode = m_graphics.precache_rebuild_vulkan ? ComputePipelineCacheMode::Full : ComputePipelineCacheMode::KnownMiss;
+			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache, mode);
+		}
 	}) && admitted;
 	if (deferred) {
 		state.Defer({.run    = [this, &module, from_assets](const std::stop_token& token) {
 			             CreateManifestComputePipeline(module, from_assets, token, true);
 		             },
-		             .wanted = [&state, id = module.id] { return state.compute_promotion.Wanted(id); }});
+		             .wanted            = [&state, id = module.id] { return state.compute_promotion.Wanted(id); },
+		             .compute_module_id = module.id});
 		return;
 	}
 	{
@@ -4402,6 +4444,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 #if defined(ANYPS5_KYTY)
 		if (release) {
 			m_released_compute.insert(module.id);
+			m_released_compute_modules[module.id] = &module;
 		} else if (created) {
 			m_async_ready_compute.try_emplace(module.id, pipeline);
 			if (cache_hit) m_cached_ready_compute.insert(module.id);

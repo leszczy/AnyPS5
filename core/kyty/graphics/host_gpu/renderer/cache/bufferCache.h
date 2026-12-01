@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
+#include "graphics/host_gpu/renderer/cache/gpuWriteEpochs.h"
 #include "graphics/host_gpu/renderer/cache/mirrorEviction.h"
 #include "graphics/host_gpu/renderer/cache/readbackPublication.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -140,8 +141,8 @@ public:
 	static void            LogWriteBlockSummary();
 	static void            NoteStagedCommandProcessorRead();
 	void CacheFaultedMemory(uint64_t vaddr, uint64_t size);
-	void RequestDeviceRange(uint64_t vaddr, uint64_t size);
-	void RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch);
+	void RequestDeviceRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested = nullptr);
+	uint64_t RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion);
 	void RequestUnimportedRange(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t ImportGeneration();
 	void ImportGuestMemory(uint64_t vaddr, uint64_t size);
@@ -191,12 +192,18 @@ public:
 	[[nodiscard]] bool IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept;
+	struct ReadbackBulkStore {
+		uint64_t begin;
+		uint64_t size;
+	};
+	static ReadbackBulkStore ExchangeReadbackBulkStore(ReadbackBulkStore store) noexcept;
 	static void NoteReplayedRead();
 	static void AllowReplayAfterReadback(uint8_t load_size) noexcept;
 	static bool TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** copied) noexcept;
 	static void NoteReplayAfterReadback(bool replayed) noexcept;
 	void        WaitReadbackRelease();
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size);
+	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size);
 	}
@@ -274,7 +281,10 @@ public:
 	bool ScatterUploadBatch(const CommandRecorder& native);
 	[[nodiscard]] uint64_t RegisterEpoch() const { return m_register_epoch; }
 	[[nodiscard]] bool HasKeptPages() const noexcept { return m_kept_pages; }
-	[[nodiscard]] uint64_t GpuWriteGeneration() const noexcept { return m_gpu_write_generation; }
+	[[nodiscard]] uint64_t GpuWriteGeneration() const noexcept { return m_gpu_write_epochs.Generation(); }
+	[[nodiscard]] bool GpuUnwrittenSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const noexcept {
+		return m_gpu_write_epochs.UnwrittenSince(epoch, vaddr, size) || NeverGpuWritten(vaddr, size);
+	}
 	[[nodiscard]] uint64_t CpuDirtyEpoch(uint64_t vaddr, uint64_t size) const {
 		uint64_t epoch = 0;
 		for (auto index = vaddr / TRACKER_REGION_SIZE; index * TRACKER_REGION_SIZE < vaddr + size;
@@ -335,7 +345,7 @@ private:
 	                                                                   bool       is_texel_buffer,
 	                                                                   ObtainFrom from = ObtainFrom::Any,
 	                                                                   HeapWriteSource writer = HeapWriteSource::Immediate);
-	void                   RequestRange(uint64_t vaddr, uint64_t size);
+	void                   RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested = nullptr);
 	void                   SetResident(uint64_t begin, uint64_t end, bool resident);
 	void                   NoteBlockRegions(uint64_t begin, uint64_t end, bool insert);
 	[[nodiscard]] bool     Holds(uint64_t vaddr, uint64_t size) const noexcept { return m_guest_mirror->Owned(vaddr, size); }
@@ -365,10 +375,11 @@ private:
 		uint64_t requested = 0;
 		uint64_t read_ahead = 0;
 		uint64_t followers = 0;
+		uint64_t bulk_store = 0;
 	};
 	void AccumulateReadbackCopies(ReadbackCopyBytes& bytes, uint64_t address, uint64_t size,
 	                              uint64_t decoded_load_bytes, std::span<const vk::BufferCopy> copies,
-	                              bool follower) const;
+	                              bool follower, ReadbackBulkStore bulk_store = {0, 0}) const;
 	void RecordReadbackTraceState(ReadbackTrace& trace, uint64_t address, uint64_t size);
 	template <bool async>
 	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace = nullptr);
@@ -404,8 +415,11 @@ private:
 	void FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace* trace, uint64_t fault, uint8_t load_size);
 	void WaitReadbackQueueCopies();
 	void DrainHostCopies();
+	void WriteStreamLabel(uint64_t address, const void* data, uint64_t size);
 	void WriteWaitLabel(uint64_t address, uint32_t value);
+	void InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size);
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
+		InvalidateGpuOrderedLabels(vaddr, size);
 		if (!m_wait_labels.empty()) {
 			m_wait_labels.erase(m_wait_labels.lower_bound(vaddr & ~uint64_t {3}),
 			                    m_wait_labels.lower_bound(vaddr + size));
@@ -500,7 +514,7 @@ private:
 	std::array<std::atomic<uint64_t>, StaleRingSize * 2> m_stale_ring {};
 	std::atomic<uint32_t>                             m_stale_ring_next {0};
 	MemoryTracker                                     m_memory_tracker;
-	uint64_t                                           m_gpu_write_generation = 0;
+	GpuWriteEpochTracker                              m_gpu_write_epochs {TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE, TRACKER_REGION_SIZE};
 	uint64_t                                          m_readback_count = 0;
 	WriteTicks                                        m_write_ticks;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_pending_writes;
@@ -653,6 +667,7 @@ private:
 	uint32_t m_device_sync_pass = 0;
 	uint32_t m_device_full_pass = 0;
 	bool     m_kept_pages       = false;
+	bool     m_windows_transient_uploads = false;
 };
 
 }

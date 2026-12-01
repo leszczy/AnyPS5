@@ -134,6 +134,11 @@ vk::Result CreateAuditedPipeline(const GraphicContext& graphics, const char* kin
 		    kind, variant, lookup ? "lookup" : "create", event, vk::to_string(result), PipelineWorkSourceName(),
 		    SteadyNs()));
 	};
+	if (graphics.precache_rebuild_vulkan) {
+		const auto result = create(flags);
+		log("unverified", result);
+		return result;
+	}
 	if (!graphics.pipeline_cache_lookup_enabled) {
 		log("unverified", vk::Result::eErrorFeatureNotPresent);
 		return create(flags);
@@ -603,8 +608,8 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 #if defined(ANYPS5_KYTY)
 static bool PipelineBinariesUsable(const GraphicContext& graphics) {
 	const auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
-	return graphics.compute_pipeline_binaries && !graphics.compute_pipeline_binary_directory.empty() &&
-	       dispatcher.vkGetPipelineKeyKHR != nullptr &&
+	return !graphics.precache_rebuild_vulkan && graphics.compute_pipeline_binaries &&
+	       !graphics.compute_pipeline_binary_directory.empty() && dispatcher.vkGetPipelineKeyKHR != nullptr &&
 	       dispatcher.vkCreatePipelineBinariesKHR != nullptr && dispatcher.vkDestroyPipelineBinaryKHR != nullptr &&
 	       dispatcher.vkGetPipelineBinaryDataKHR != nullptr && dispatcher.vkReleaseCapturedPipelineDataKHR != nullptr;
 }
@@ -1771,6 +1776,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                          const ShaderModule& module, vk::PipelineCache cache, vk::Result* lookup_result) {
 	if (lookup_result != nullptr) *lookup_result = vk::Result::eErrorFeatureNotPresent;
+	if (graphics.precache_rebuild_vulkan) return false;
 	const bool driver_lookup = graphics.pipeline_cache_lookup_enabled && cache != nullptr;
 #if defined(ANYPS5_KYTY)
 	if (!driver_lookup && !CanUseComputeBinaries(graphics, module)) {

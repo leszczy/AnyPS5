@@ -140,10 +140,17 @@ void GraphicContext::LogMemoryMinute(const char* reason, uint64_t seconds, bool 
 		return driver_memory_report ? Value(driver_memory_report->Bytes(kind)) : "na";
 	};
 	line += fmt::format(" parked_local={} mirror_bound={} imported_host={} driver_pipeline={}"
-	                    " driver_descriptor_pool={} driver_command_pool={}",
+	                    " driver_descriptor_pool={} driver_command_pool={} driver_device_memory={} driver_buffer={}"
+	                    " driver_image={} driver_other={}",
 	                    parked_local.load(std::memory_order_relaxed), resident.load(std::memory_order_relaxed),
 	                    imported.load(std::memory_order_relaxed), driver(DriverMemoryReport::Pipeline), driver(DriverMemoryReport::DescriptorPool),
-	                    driver(DriverMemoryReport::CommandPool));
+	                    driver(DriverMemoryReport::CommandPool), driver(DriverMemoryReport::DeviceMemory),
+	                    driver(DriverMemoryReport::Buffer), driver(DriverMemoryReport::Image), driver(DriverMemoryReport::Other));
+	if (driver_memory_report) {
+		for (uint32_t type = 0; type < DriverMemoryReport::OtherTypes; ++type) {
+			if (const auto bytes = driver_memory_report->OtherBytes(type); bytes != 0) line += fmt::format(" driver_type{}={}", type, bytes);
+		}
+	}
 	const auto modules = LiveShaderModules();
 	line += fmt::format(" pipelines={} pipeline_caches={} descriptor_pools={} command_pools={} shader_modules={},{}",
 	                    live_objects<vk::Pipeline>.load(std::memory_order_relaxed),

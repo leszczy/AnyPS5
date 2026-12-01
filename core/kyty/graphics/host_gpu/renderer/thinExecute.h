@@ -163,6 +163,7 @@ void PackPushData(const PushPlan& plan, std::span<const uint32_t> user_sgpr, con
 
 struct DispatchPlan {
 	vk::Pipeline            pipeline    = nullptr;
+	uint32_t*               last_use    = nullptr;
 	vk::PipelineLayout      layout      = nullptr;
 	vk::ShaderStageFlags    push_stages = {};
 	PushPlan                push;

@@ -106,12 +106,15 @@ struct StateKeyCache {
 
 struct SubmitInfo {
 	static constexpr uint32_t MaxSemaphores = 3;
+	using WaitGate                          = bool (*)(void* owner, uint64_t value);
 
 	std::array<vk::Semaphore, MaxSemaphores>          wait_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               wait_ticks {};
 	std::array<vk::PipelineStageFlags, MaxSemaphores> wait_stages {};
 	std::array<vk::Semaphore, MaxSemaphores>          signal_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               signal_ticks {};
+	std::array<WaitGate, MaxSemaphores>               wait_gates {};
+	std::array<void*, MaxSemaphores>                  wait_gate_owners {};
 	uint32_t                                          num_wait_semaphores   = 0;
 	uint32_t                                          num_signal_semaphores = 0;
 
@@ -120,7 +123,29 @@ struct SubmitInfo {
 		EXIT_IF(semaphore == nullptr || num_wait_semaphores >= MaxSemaphores);
 		wait_semaphores[num_wait_semaphores] = semaphore;
 		wait_ticks[num_wait_semaphores]      = tick;
+		wait_gates[num_wait_semaphores]       = nullptr;
+		wait_gate_owners[num_wait_semaphores] = nullptr;
 		wait_stages[num_wait_semaphores++]   = stage;
+	}
+
+	void AddGatedWait(vk::Semaphore semaphore, uint64_t tick, WaitGate gate, void* owner) {
+		AddWait(semaphore, tick);
+		wait_gates[num_wait_semaphores - 1]       = gate;
+		wait_gate_owners[num_wait_semaphores - 1] = owner;
+	}
+
+	void PassWaitGates() {
+		uint32_t kept = 0;
+		for (uint32_t index = 0; index < num_wait_semaphores; index++) {
+			if (wait_gates[index] != nullptr && !wait_gates[index](wait_gate_owners[index], wait_ticks[index])) continue;
+			wait_semaphores[kept]  = wait_semaphores[index];
+			wait_ticks[kept]       = wait_ticks[index];
+			wait_stages[kept]      = wait_stages[index];
+			wait_gates[kept]       = nullptr;
+			wait_gate_owners[kept] = nullptr;
+			kept++;
+		}
+		num_wait_semaphores = kept;
 	}
 
 	void AddSignal(vk::Semaphore semaphore, uint64_t tick = 1) {
@@ -413,13 +438,14 @@ private:
 
 	struct TableBindingState {
 		struct Range {
-			TableResolution*        resolution = nullptr;
-			uint32_t                capacity   = 0;
-			uint64_t                slots_id   = 0;
-			uint64_t                generation = 0;
-			uint64_t                identity   = 0;
-			std::array<uint64_t, 4> known_ids {};
-			uint32_t                known_next = 0;
+			TableResolution*         resolution   = nullptr;
+			uint32_t                 capacity     = 0;
+			uint32_t                 active_slots = 0;
+			uint64_t                 slots_id     = 0;
+			uint64_t                 generation   = 0;
+			uint64_t                 identity     = 0;
+			std::array<uint64_t, 16> known_ids {};
+			uint32_t                 known_next = 0;
 		};
 		struct Element {
 			TableElementResolution*               resolution = nullptr;
@@ -442,11 +468,20 @@ private:
 		std::vector<uint32_t>                slots;
 		std::vector<vk::DescriptorImageInfo> infos;
 		std::vector<vk::DescriptorImageInfo> slot_infos;
-		std::vector<uint32_t>                element_slot_begin;
-		std::vector<uint32_t>                element_slots;
+		std::vector<uint32_t>                element_slot_head;
+		std::vector<uint32_t>                element_slot_count;
+		std::vector<uint32_t>                slot_prev;
+		std::vector<uint32_t>                slot_next;
+		uint32_t                             unused_elements = 0;
+		std::unordered_map<uint32_t, uint32_t> version_to_element;
 		std::vector<PageSpan>                spans;
 		uint64_t                             max_span = 0;
 		std::vector<uint32_t>                always;
+		std::vector<uint32_t>                always_settled;
+		uint64_t                             settled_clear_epoch   = 0;
+		uint64_t                             settled_backing_epoch = 0;
+		uint64_t                             settled_set_epoch     = 0;
+		bool                                 settled_dirty         = false;
 		std::vector<uint32_t>                unchecked_backing;
 		bool                                 compute = false;
 		std::vector<uint64_t>                marks;
@@ -503,7 +538,13 @@ private:
 	void RebuildTableSpans(TableBindingState& state);
 	static void AddTableSpans(TableBindingState& state, uint32_t element);
 	void MergeTableSpans(TableBindingState& state, size_t sorted);
+	static void AttachTableSlot(TableBindingState& state, uint32_t slot, uint32_t element);
+	static void DetachTableSlot(TableBindingState& state, uint32_t slot);
 	static void IndexTableSlots(TableBindingState& state);
+	std::vector<uint32_t> m_table_dirty_slots;
+	std::vector<uint32_t> m_table_ring_slots;
+	std::vector<uint64_t> m_table_ring_seen;
+	uint64_t              m_table_ring_stamp = 0;
 	void PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                     const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
 	                     TableBindingState& state, PreparedBindings& prepared, uint64_t stamp);
@@ -723,10 +764,12 @@ private:
 			uint64_t          tick    = 0;
 			uint64_t          version = 0;
 		};
-		static constexpr uint8_t Always         = 1u;
-		static constexpr uint8_t AlwaysListed   = 2u;
-		static constexpr uint8_t Unchecked      = 4u;
-		static constexpr uint8_t UncheckedListed = 8u;
+		static constexpr uint8_t Always            = 1u;
+		static constexpr uint8_t AlwaysListed      = 2u;
+		static constexpr uint8_t Unchecked         = 4u;
+		static constexpr uint8_t UncheckedListed   = 8u;
+		static constexpr uint8_t AlwaysSettled     = 16u;
+		static constexpr uint8_t AlwaysSettledListed = 32u;
 		std::vector<Range>                                  ranges;
 		std::vector<TableElementResolution*>                elements;
 		std::vector<vk::DescriptorImageInfo>                infos;
@@ -741,6 +784,7 @@ private:
 		size_t                                              sorted_spans = 0;
 		uint64_t                                            max_span     = 0;
 		std::vector<uint32_t>                               always;
+		std::vector<uint32_t>                               always_settled;
 		std::vector<uint32_t>                               unchecked;
 		std::vector<Set>                                    ring;
 		std::vector<std::pair<uint64_t, uint32_t>>          log;
@@ -749,6 +793,9 @@ private:
 		uint64_t                                            element_seq   = 0;
 		uint64_t                                            set_epoch     = 0;
 		uint64_t                                            backing_epoch = 0;
+		uint64_t                                            settled_clear_epoch   = 0;
+		uint64_t                                            settled_backing_epoch = 0;
+		uint64_t                                            settled_set_epoch     = 0;
 		uint64_t                                            version       = 1;
 		uint64_t                                            log_floor     = 1;
 		uint64_t                                            last_used     = 0;
@@ -757,6 +804,7 @@ private:
 		uint32_t                                            total         = 0;
 		uint32_t                                            current       = UINT32_MAX;
 		bool                                                built         = false;
+		bool                                                settled_dirty = false;
 	};
 	struct RuntimeTableStats {
 		uint64_t dispatches    = 0;
@@ -895,7 +943,7 @@ private:
 	ThinDispatches& OwnThin();
 	[[nodiscard]] bool TryThinDispatch(CommandBuffer& buffer, const HW::ComputeShaderInfo& cs_regs,
 	                                   const uint32_t (&groups)[3], uint32_t mode, bool async_compute);
-	void LearnThinDispatch(const ShaderComputeInputInfo& input_info, const PipelineCache::Pipeline& pipeline,
+	void LearnThinDispatch(const ShaderComputeInputInfo& input_info, PipelineCache::Pipeline& pipeline,
 	                       const PreparedBindings& bindings, const HW::ComputeShaderInfo& cs_regs, uint32_t mode,
 	                       bool writes, bool indirect_writes);
 	void NoteThinRefused(Thin::Refusal refusal, bool remember);

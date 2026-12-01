@@ -368,6 +368,7 @@ void PipelineCache::LogStallStats(bool force) {
 	              stats.over_100ms, stats.over_500ms, stats.pipelines);
 	if (!m_async_threads.empty()) {
 		const auto waits = m_async_first_waits.load(std::memory_order_relaxed);
+		const auto* render = m_render.load(std::memory_order_acquire);
 		PrecompileLog("[kyty-async] mode {}: first draws waited {} times for {:.3f} s, {} served by the worker; "
 		              "probes {} for {:.3f} s, {} created at once; flips {}",
 		              Config::AsyncPipelinesProbe() ? 2 : 1, waits,
@@ -376,7 +377,7 @@ void PipelineCache::LogStallStats(bool force) {
 		              m_async_probes.load(std::memory_order_relaxed),
 		              static_cast<double>(m_async_probe_ns.load(std::memory_order_relaxed)) / 1e9,
 		              m_async_created_now.load(std::memory_order_relaxed),
-		              m_render != nullptr ? m_render->FlipNumber() : 0u);
+		              render != nullptr ? render->FlipNumber() : 0u);
 	}
 	if (m_libraries != nullptr) {
 		m_libraries->LogStats();
@@ -510,6 +511,12 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		if (m_libraries != nullptr) {
 			m_libraries->Tick();
 		}
+#if defined(__GLIBC__)
+		if (const auto memory = Common::ReadSystemMemory()) {
+			const bool has_headroom = memory->available > ManifestAdmission::Reserve(memory->total) * 2u;
+			PreRehydrateWarmPipelines(has_headroom);
+		}
+#endif
 		if (Clock::now() - stats_logged >= LogPeriod) {
 			stats_logged = Clock::now();
 			LogStallStats(false);

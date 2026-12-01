@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
+#include "prx/libc/include/Shutdown.hpp"
 
 #include <algorithm>
 #include <array>
@@ -276,10 +277,19 @@ bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size, con
 	return true;
 }
 
+[[noreturn]] static void RequiredBackingWriteFailed(uint64_t vaddr, uint64_t size) noexcept {
+	Shim::Fail("KytyShim memory: required backing write failed, addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n", vaddr, size);
+}
+
 void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
-	if (!TryWriteBacking(vaddr, data, size)) {
-		Shim::Fail("KytyShim memory: required backing write failed, addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n", vaddr, size);
-	}
+	if (!TryWriteBacking(vaddr, data, size)) RequiredBackingWriteFailed(vaddr, size);
+}
+
+bool WriteDeferredReadbackBacking(uint64_t vaddr, const void* data, uint64_t size,
+                                   const std::atomic<bool>& renderer_closing) noexcept {
+	if (TryWriteBacking(vaddr, data, size)) return true;
+	if (renderer_closing.load(std::memory_order_acquire) || LibcShutdownToken_nid_postfix().stop_requested()) return false;
+	RequiredBackingWriteFailed(vaddr, size);
 }
 
 void InvalidateMemory(uint64_t vaddr, uint64_t size) {

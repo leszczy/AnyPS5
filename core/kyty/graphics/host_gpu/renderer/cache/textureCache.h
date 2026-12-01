@@ -10,11 +10,13 @@
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/cacheGcHistory.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cache/settledMetadata.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <bitset>
@@ -130,30 +132,17 @@ public:
 		       Image::CpuDirtyEpoch();
 	}
 	std::atomic<uint64_t> m_meta_epoch {0};
+	std::atomic<uint64_t> m_surface_meta_insert_epoch {1};
 	void                    ForgetSettledMetadata(uint64_t vaddr, uint64_t size);
 	void                    NoteSettledMetadata(GuestRange range);
-	static constexpr size_t MaxSettledMetadata = 256;
-	std::mutex              m_settled_lock;
-	std::vector<GuestRange> m_settled_ranges;
-	std::atomic<uint64_t>   m_settled_begin {UINT64_MAX};
-	std::atomic<uint64_t>   m_settled_end {0};
-	std::atomic<uint64_t>   m_color_clear_epoch {1};
-	static constexpr uint32_t                 SettledGranuleBits = 16;
-	std::array<std::atomic<uint64_t>, 64> m_settled_granules {};
-	[[nodiscard]] bool MaybeSettled(uint64_t vaddr, uint64_t size) const {
-		const auto first = vaddr >> SettledGranuleBits;
-		const auto last  = (vaddr + size - 1) >> SettledGranuleBits;
-		if (last - first >= 64) return true;
-		for (auto granule = first; granule <= last; ++granule) {
-			const auto bit = granule & 4095u;
-			if (((m_settled_granules[bit >> 6u].load(std::memory_order_acquire) >> (bit & 63u)) & 1u) != 0) return true;
-		}
-		return false;
-	}
+	SettledMetadataTracker  m_settled;
 	[[nodiscard]] uint64_t ResolutionEpoch() const { return m_image_set_epoch; }
 	[[nodiscard]] uint64_t StartEpoch() const { return m_image_set_epoch; }
 	[[nodiscard]] uint64_t GcTick() const noexcept { return m_gc_tick; }
 	[[nodiscard]] uint64_t CurrentFrame() const noexcept { return m_gc_tick; }
+	[[nodiscard]] uint64_t SurfaceMetaInsertEpoch() const noexcept {
+		return m_surface_meta_insert_epoch.load(std::memory_order_acquire);
+	}
 	[[nodiscard]] bool     RegistrationsSince(uint64_t address, uint64_t size, uint64_t epoch) {
         return ImageEpochInRegion(address, size) > epoch;
 	}
@@ -167,21 +156,19 @@ public:
 		return overlap;
 	}
 	[[nodiscard]] bool IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool storage_dcc);
-	[[nodiscard]] uint64_t ColorClearEpoch() const noexcept {
-		return m_color_clear_epoch.load(std::memory_order_acquire);
-	}
+	[[nodiscard]] uint64_t ColorClearEpoch() const noexcept { return m_settled.Epoch(); }
 	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc);
 	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc, uint64_t& memo) {
-		const auto epoch = m_color_clear_epoch.load(std::memory_order_acquire);
+		const auto epoch = m_settled.Epoch();
 		if (memo == epoch) return true;
 		const bool settled = ColorClearSettled(desc);
-		if (settled) memo = epoch;
+		if (settled && m_settled.Epoch() == epoch) memo = epoch;
 		return settled;
 	}
+	[[nodiscard]] bool ColorClearApplied(ImageId id, const ImageDesc& desc);
 	void NoteMetadataWrite(uint64_t vaddr, uint64_t size) {
 		DropPendingMetaClears(vaddr, size);
-		if (vaddr < m_settled_end.load(std::memory_order_acquire) &&
-		    vaddr + size > m_settled_begin.load(std::memory_order_acquire) && MaybeSettled(vaddr, size)) {
+		if (m_settled.MaybeSettled(vaddr, size)) {
 			ForgetSettledMetadata(vaddr, size);
 		}
 	}
@@ -215,6 +202,7 @@ public:
 	void UnpinImage(TableImageRef ref);
 	void EvictUnread(ImageId id, uint64_t serial);
 	void RunGarbageCollector();
+	[[nodiscard]] uint64_t RetireColdTexturesUnderPressure();
 
 private:
 	struct ColorClearKey {
@@ -233,9 +221,8 @@ private:
 	struct ColorClearMemo {
 		ColorClearKey key {};
 		uint64_t clear_epoch = 0, cpu_epoch = 0, gpu_epoch = 0, mapping = 0, writes = 0;
-		uint64_t viewed_stamp = 0, image_stamp = 0;
-		uint32_t version = 0;
-		bool settled = false, sole_image = false, sole_backing = false;
+		uint64_t viewed_stamp = 0, image_stamp = 0, content_version = 0;
+		bool settled = false, applied_clear = false, sole_backing = false, viewed_sole = false, has_stamps = false;
 		std::vector<uint8_t> codes;
 	};
 	using ColorClearMemos = std::array<ColorClearMemo, 65536>;
@@ -458,6 +445,7 @@ private:
 	[[nodiscard]] ImageId       FindImageImpl(ImageDesc& desc, bool exact_format, bool speculative,
 	                                          ImageId* depth_source = nullptr,
 	                                          const char** refusal = nullptr);
+	void TrimToBaseLevel(ImageDesc& desc, std::optional<ImageInfo>& full) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] static bool   DepthOverlapNeedsRecreate(const ImageInfo& requested,
 	                                                      BindingType binding, const Image& cached);
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, const ImageDesc& desc,
@@ -593,9 +581,11 @@ private:
 	bool             m_collecting = false;
 	std::vector<std::pair<ImageId, uint64_t>> m_unread_images KYTY_GUARDED_BY(m_lock);
 	void             UpdateMemoryThresholds(uint64_t budget_bytes);
+	static bool      CanRetireCleanTexture(const Image& image);
 	void             EvictUnreadImages(uint64_t& used) KYTY_REQUIRES(m_lock);
 	CacheGcHistory<160> m_gc_history KYTY_GUARDED_BY(m_lock);
 	void CollectAt(std::chrono::steady_clock::time_point now);
+	std::chrono::steady_clock::time_point m_next_pressure_retirement {};
 	uint64_t         m_gc_tick                = 0;
 	std::atomic<uint32_t> m_partial_candidates {0};
 	uint64_t         m_image_set_epoch        = 0;

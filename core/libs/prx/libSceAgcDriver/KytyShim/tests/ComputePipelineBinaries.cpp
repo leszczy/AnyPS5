@@ -259,6 +259,92 @@ vk::Result Create(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, c
 	return CreateComputePipeline(graphics, pipeline, module, nullptr, mode);
 }
 
+struct ApplicationCacheCreateProbe {
+	inline static ApplicationCacheCreateProbe* active = nullptr;
+	PFN_vkCreateComputePipelines               previous = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
+	vk::PipelineCache                          expected;
+	uint32_t                                   calls = 0;
+	bool                                       direct = true;
+
+	explicit ApplicationCacheCreateProbe(vk::PipelineCache cache): expected(cache) {
+		active = this;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = Observe;
+	}
+	~ApplicationCacheCreateProbe() {
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = previous;
+		active = nullptr;
+	}
+
+	static VKAPI_ATTR VkResult VKAPI_CALL Observe(VkDevice device, VkPipelineCache cache, uint32_t count,
+	                                             const VkComputePipelineCreateInfo* infos,
+	                                             const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+		auto& probe = *active;
+		probe.calls += count;
+		probe.direct &= cache == static_cast<VkPipelineCache>(probe.expected);
+		for (uint32_t i = 0; i < count; ++i) {
+			VkPipelineCreateFlags2KHR flags = infos[i].flags;
+			for (auto* next = static_cast<const VkBaseInStructure*>(infos[i].pNext); next; next = next->pNext) {
+				if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+					flags = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(next)->flags;
+				}
+				probe.direct &= next->sType != VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR;
+			}
+			probe.direct &= (flags & (VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR |
+			                          VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR)) == 0;
+		}
+		return probe.previous(device, cache, count, infos, allocator, pipelines);
+	}
+};
+
+void RebuildApplicationCache(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module,
+                             const fs::path& existing_binary) {
+	const auto saved_binary = ReadFile(existing_binary);
+	const auto saved_time = fs::last_write_time(existing_binary);
+	const vk::PipelineCacheCreateInfo empty {};
+	vk::PipelineCache application_cache;
+	Require(graphics.device.createPipelineCache(&empty, nullptr, &application_cache) == vk::Result::eSuccess,
+	        "could not create the application pipeline cache");
+
+	graphics.precache_rebuild_vulkan = true;
+	PipelineCache::Pipeline pipeline;
+	{
+		ApplicationCacheCreateProbe probe(application_cache);
+		Check(!FindComputePipeline(graphics, pipeline, module, application_cache),
+		      "rebuild mode accepted a lookup while a compute sidecar was present");
+		Destroy(graphics, pipeline);
+		Check(probe.calls == 0, "rebuild mode probed Vulkan instead of taking the application-cache fill path");
+		Require(CreateComputePipeline(graphics, pipeline, module, application_cache, ComputePipelineCacheMode::Full) ==
+		            vk::Result::eSuccess,
+		        "the large pipeline did not build into the application cache");
+		Check(probe.calls == 1 && probe.direct, "the rebuild did not issue exactly one direct application-cache create");
+	}
+	Check(dispatcher.Run(pipeline, 43u) == Expected(43u, BigSteps), "the rebuilt pipeline computes a wrong value");
+	Destroy(graphics, pipeline);
+	graphics.precache_rebuild_vulkan = false;
+	Check(ReadFile(existing_binary) == saved_binary && fs::last_write_time(existing_binary) == saved_time,
+	      "the application-cache rebuild rewrote the compute sidecar");
+
+	if (graphics.pipeline_cache_lookup_enabled && graphics.pipeline_binary_internal_cache_disabled) {
+		size_t size = 0;
+		Require(graphics.device.getPipelineCacheData(application_cache, &size, nullptr) == vk::Result::eSuccess && size != 0,
+		        "could not size the rebuilt application cache");
+		std::vector<uint8_t> data(size);
+		Require(graphics.device.getPipelineCacheData(application_cache, &size, data.data()) == vk::Result::eSuccess,
+		        "could not serialize the rebuilt application cache");
+		vk::PipelineCache restored;
+		const vk::PipelineCacheCreateInfo populated {.initialDataSize = size, .pInitialData = data.data()};
+		Require(graphics.device.createPipelineCache(&populated, nullptr, &restored) == vk::Result::eSuccess,
+		        "could not reload the rebuilt application cache");
+		graphics.compute_pipeline_binaries = false;
+		Check(FindComputePipeline(graphics, pipeline, module, restored),
+		      "the serialized application cache could not restore the exact compute pipeline without compilation");
+		Destroy(graphics, pipeline);
+		graphics.compute_pipeline_binaries = true;
+		graphics.device.destroyPipelineCache(restored, nullptr);
+	}
+	graphics.device.destroyPipelineCache(application_cache, nullptr);
+}
+
 void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module, const fs::path& path,
                  const std::vector<char>& bytes, const std::string& what, uint32_t seed) {
 	WriteFile(path, bytes);
@@ -340,6 +426,7 @@ int Run(GraphicContext& graphics) {
 			Check(dispatcher.Run(pipeline, 11u) == Expected(11u, BigSteps),
 			      "the restored pipeline computes a wrong value");
 			Destroy(graphics, pipeline);
+			RebuildApplicationCache(graphics, dispatcher, big, path);
 
 			const auto old_time = fs::file_time_type::clock::now() - std::chrono::hours(1);
 			fs::last_write_time(path, old_time);
