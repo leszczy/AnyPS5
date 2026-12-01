@@ -215,6 +215,7 @@ public:
 	void UnpinImage(TableImageRef ref);
 	void EvictUnread(ImageId id, uint64_t serial);
 	void RunGarbageCollector();
+	[[nodiscard]] uint64_t RetireColdTexturesUnderPressure();
 
 private:
 	struct ColorClearKey {
@@ -593,9 +594,11 @@ private:
 	bool             m_collecting = false;
 	std::vector<std::pair<ImageId, uint64_t>> m_unread_images KYTY_GUARDED_BY(m_lock);
 	void             UpdateMemoryThresholds(uint64_t budget_bytes);
+	static bool      CanRetireCleanTexture(const Image& image);
 	void             EvictUnreadImages(uint64_t& used) KYTY_REQUIRES(m_lock);
 	CacheGcHistory<160> m_gc_history KYTY_GUARDED_BY(m_lock);
 	void CollectAt(std::chrono::steady_clock::time_point now);
+	std::chrono::steady_clock::time_point m_next_pressure_retirement {};
 	uint64_t         m_gc_tick                = 0;
 	std::atomic<uint32_t> m_partial_candidates {0};
 	uint64_t         m_image_set_epoch        = 0;

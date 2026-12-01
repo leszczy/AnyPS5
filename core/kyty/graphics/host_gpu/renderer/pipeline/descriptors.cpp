@@ -2457,6 +2457,17 @@ void RenderExecutor::BeginGuestOperation(uint32_t queue, bool dispatch, bool dra
 		}
 	}
 	m_guest_queue = queue;
+	const auto retired = draw || dispatch ? m_context.GetTextureCache().RetireColdTexturesUnderPressure() : 0;
+	if (retired != 0) {
+		FlushDeferredDispatchBarrier();
+		m_context.GetCommandScheduler().Finish();
+		m_context.GetDescriptorHeap().TrimCompletedPools();
+		m_context.GetGraphics().TrimRecycledImages();
+		m_shader_write_deferred = false;
+		InvalidateRenderTargetMemo();
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-image-alloc] retired {} bytes of cold textures at GPU operation boundary\n", retired));
+	}
 	m_context.GetOcclusionQueries().DropReadTargets();
 	if (m_shader_write_deferred && (!draw || guest_sync || queue != m_shader_write_queue)) {
 		m_shader_write_deferred = false;

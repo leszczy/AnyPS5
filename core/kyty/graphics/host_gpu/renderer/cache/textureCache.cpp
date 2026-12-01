@@ -4588,14 +4588,51 @@ void TextureCache::EvictUnread(ImageId id, uint64_t serial) {
 	m_unread_images.emplace_back(id, serial);
 }
 
+bool TextureCache::CanRetireCleanTexture(const Image& image) {
+	return image.registered && !image.depth_id && image.stencil_ids.empty() &&
+	       !image.is_depth_copy && !image.is_stencil_copy && !image.usage.video_out &&
+	       !IsTargetImage(image) && !image.binding.is_bound && !image.binding.is_target &&
+	       !image.binding.shader_write && image.heap_refs.load(std::memory_order_relaxed) == 0u &&
+	       image.table_pins == 0 && !image.IsGpuModified() && !image.IsBufferModified();
+}
+
+uint64_t TextureCache::RetireColdTexturesUnderPressure() {
+	constexpr uint64_t PressureHeadroom = 1792ull << 20u;
+	constexpr uint64_t BatchBytes       = 128ull << 20u;
+	const auto now = std::chrono::steady_clock::now();
+	if (now < m_next_pressure_retirement) return 0;
+	m_next_pressure_retirement = now + std::chrono::milliseconds(250);
+	const auto local = m_graphics.GetLocalMemoryUsage();
+	if (local.budget == 0 || local.budget - std::min(local.budget, local.usage) >= PressureHeadroom) return 0;
+
+	Common::ScopedLock lock {m_lock};
+	if (m_gc_tick == 0) return 0;
+	const auto cutoff = m_gc_history.Cutoff<GcCriticalAge>(m_gc_tick - 1);
+	if (!cutoff) return 0;
+	std::array<ImageId, 32> retired {};
+	uint64_t bytes = 0;
+	size_t count = 0;
+	m_lru_cache.ForEachItemBelow(*cutoff, [&](ImageId id) KYTY_REQUIRES(m_lock) {
+		const auto* image = m_slot_images.try_get(id);
+		if (image == nullptr || !image->backing.charge.local || !CanRetireCleanTexture(*image) ||
+		    image->readback_begin != 0 || m_download_images.contains(id)) return false;
+		const auto size = image->backing.charge.bytes;
+		if (size == 0 || size > BatchBytes - bytes) return false;
+		retired[count++] = id;
+		bytes += size;
+		return count == retired.size() || bytes >= BatchBytes;
+	});
+	for (const auto id: std::span(retired).first(count)) {
+		FreeImage(id);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+	}
+	return bytes;
+}
+
 void TextureCache::EvictUnreadImages(uint64_t& used) {
 	for (const auto& [id, serial]: m_unread_images) {
 		auto* owner = m_slot_images.try_get(id);
-		if (owner == nullptr || owner->serial != serial || !owner->registered || owner->depth_id ||
-		    !owner->stencil_ids.empty() || owner->is_depth_copy || owner->is_stencil_copy || owner->usage.video_out ||
-		    owner->usage.render_target || IsTargetImage(*owner) || owner->binding.is_bound || owner->binding.is_target ||
-		    owner->binding.shader_write || owner->heap_refs.load(std::memory_order_relaxed) != 0u ||
-		    owner->table_pins != 0 || owner->IsGpuModified() || owner->IsBufferModified()) {
+		if (owner == nullptr || owner->serial != serial || !CanRetireCleanTexture(*owner)) {
 			continue;
 		}
 		used -= std::min(used, owner->AccountedSize());
